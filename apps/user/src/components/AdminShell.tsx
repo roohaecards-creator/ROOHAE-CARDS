@@ -166,8 +166,24 @@ export function AdminShell({ children }: { children: ReactNode }) {
         </header>
 
         {/* Page Content */}
-        <main className="flex-1 overflow-y-auto px-8 py-10">
-          <div className="max-w-[1400px] w-full mx-auto">{children}</div>
+        <main className="flex-1 overflow-y-auto px-8 py-10 flex flex-col justify-between">
+          <div className="max-w-[1400px] w-full mx-auto flex-1">{children}</div>
+          <footer className="mt-8 border-t border-[#E7DDD6]/60 pt-4 text-[12px] text-[#6B6B6B]">
+            <div className="max-w-[1400px] mx-auto flex flex-col sm:flex-row items-center justify-between gap-2">
+              <span>&copy; 2026 Roohae</span>
+              <span>
+                Design &amp; Developed by{' '}
+                <a
+                  href="https://vitamin7.in/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-medium text-[#1F1F1F] hover:text-[#C5A572] underline underline-offset-2 transition-colors"
+                >
+                  vitamin7
+                </a>
+              </span>
+            </div>
+          </footer>
         </main>
       </div>
     </div>

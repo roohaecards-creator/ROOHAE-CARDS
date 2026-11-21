@@ -39,7 +39,7 @@ export const EditorialFooter = () => {
         transition={{ duration: 0.8, ease: "easeOut" }}
       >
         {/* Bottom Section */}
-        <div className="w-full max-w-7xl mx-auto px-6 py-2 flex justify-center text-center">
+        <div className="w-full max-w-7xl mx-auto px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-center sm:text-left">
           <p
             className="font-sans uppercase tracking-[0.1em]"
             style={{
@@ -49,6 +49,24 @@ export const EditorialFooter = () => {
             }}
           >
             Crafted with Purpose • &copy; 2026 Roohae
+          </p>
+          <p
+            className="font-sans uppercase tracking-[0.1em]"
+            style={{
+              color: "rgba(242,198,216,0.65)",
+              fontSize: "13px",
+              fontWeight: 400,
+            }}
+          >
+            Design &amp; Developed by{" "}
+            <a
+              href="https://vitamin7.in/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline underline-offset-4 hover:text-white transition-colors duration-200"
+            >
+              vitamin7
+            </a>
           </p>
         </div>
       </motion.div>

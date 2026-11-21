@@ -140,7 +140,25 @@ export function AdminShell({ children }: { children: ReactNode }) {
       </aside>
 
       {/* Content */}
-      <main className="ml-64 min-h-screen flex-1 p-8">{children}</main>
+      <main className="ml-64 min-h-screen flex-1 p-8 flex flex-col justify-between">
+        <div className="flex-1">{children}</div>
+        <footer className="mt-8 border-t border-slate-200 dark:border-slate-800 pt-4 text-xs text-slate-400">
+          <div className="flex flex-col sm:flex-row items-center justify-between gap-2">
+            <span>&copy; 2026 Roohae</span>
+            <span>
+              Design &amp; Developed by{' '}
+              <a
+                href="https://vitamin7.in/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-medium text-slate-600 dark:text-slate-300 hover:text-brand-600 underline underline-offset-2 transition-colors"
+              >
+                vitamin7
+              </a>
+            </span>
+          </div>
+        </footer>
+      </main>
     </div>
   );
 }

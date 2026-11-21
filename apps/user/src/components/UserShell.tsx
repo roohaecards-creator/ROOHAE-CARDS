@@ -154,6 +154,24 @@ export function UserShell({ children }: { children: ReactNode }) {
       <main className="flex-1 mx-auto w-full max-w-7xl px-8 py-10">
         {children}
       </main>
+
+      {/* ── Footer ── */}
+      <footer className="mt-auto border-t border-[#E7DDD6]/60 py-4 px-8 text-[12px] text-[#6B6B6B]">
+        <div className="mx-auto flex max-w-7xl flex-col sm:flex-row items-center justify-between gap-2">
+          <span>&copy; 2026 Roohae</span>
+          <span>
+            Design &amp; Developed by{' '}
+            <a
+              href="https://vitamin7.in/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-medium text-[#1F1F1F] hover:text-[#C5A572] underline underline-offset-2 transition-colors"
+            >
+              vitamin7
+            </a>
+          </span>
+        </div>
+      </footer>
     </div>
   );
 }
