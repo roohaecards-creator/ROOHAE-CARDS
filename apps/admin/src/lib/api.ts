@@ -3,8 +3,9 @@
  * Administrative frontend API client configuration and authentication store initialization.
  *
  * MAIN RESPONSIBILITY:
- * Configures the Axios-based API client with JWT interceptors, base URL from environment,
- * persistent admin token storage in localStorage ('roohae-admin-auth'), and session expiry redirect.
+ * Configures the Axios API client with proactive & single-flight token refresh,
+ * HttpOnly cookie credentials, admin session persistence ('roohae-admin-auth'),
+ * and non-destructive session-expired handling inside the template editor.
  *
  * CONNECTED SYSTEMS:
  * - packages/ui/src/lib/api.ts (createApiClient)
@@ -24,11 +25,21 @@ export const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost
 // Zustand store persisting admin credentials under localStorage key 'roohae-admin-auth'.
 export const useAuthStore = createAuthStore('roohae-admin-auth');
 
+function isInEditorRoute(): boolean {
+  if (typeof window === 'undefined') return false;
+  return window.location.pathname.startsWith('/editor/');
+}
+
 export const api = createApiClient(API_BASE_URL, {
+  scope: 'admin',
   getTokens: () => useAuthStore.getState().tokens,
   setTokens: (tokens) => useAuthStore.getState().setTokens(tokens),
   onSessionExpired: () => {
-    useAuthStore.getState().clear();
-    if (typeof window !== 'undefined') window.location.href = '/login';
+    const store = useAuthStore.getState();
+    store.markSessionExpired();
+    if (typeof window !== 'undefined' && !isInEditorRoute()) {
+      store.clear();
+      window.location.href = '/login';
+    }
   },
 });

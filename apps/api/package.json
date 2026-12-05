@@ -9,6 +9,8 @@
     "start": "node dist/server.js",
     "seed": "tsx src/scripts/seed.ts",
     "reset": "tsx src/scripts/reset.ts",
+    "migrate:gridfs": "tsx src/scripts/migrate-to-gridfs.ts",
+    "test": "tsx --test src/tests/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

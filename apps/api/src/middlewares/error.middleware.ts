@@ -68,6 +68,24 @@ export function errorHandler(
     return;
   }
 
+  const errName = (err as { name?: string })?.name ?? '';
+  if (
+    errName === 'MongoServerSelectionError' ||
+    errName === 'MongoNetworkError' ||
+    errName === 'MongoNotConnectedError' ||
+    errName === 'MongooseServerSelectionError'
+  ) {
+    logger.error({ method: req.method, path: req.path, errName }, 'MongoDB storage unavailable');
+    res.status(503).json({
+      success: false,
+      error: {
+        code: 'STORAGE_UNAVAILABLE',
+        message: 'Database storage is temporarily unavailable',
+      },
+    });
+    return;
+  }
+
   logger.error({ err }, 'Unhandled error');
   res.status(500).json({
     success: false,

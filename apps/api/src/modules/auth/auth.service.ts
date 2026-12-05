@@ -1,23 +1,25 @@
 /**
  * FILE PURPOSE:
- * Authentication business logic, credential hashing, and JWT token lifecycle service.
+ * Authentication business logic, credential hashing, refresh session rotation, and revocation.
  *
  * MAIN RESPONSIBILITY:
  * Handles bcrypt password hashing/verification, user registration, login credential checks,
- * JWT access/refresh token signing, token revocation via tokenVersion bumps, and profile updates.
+ * JWT access/refresh token signing, per-session SHA-256 refresh token persistence and rotation,
+ * reuse detection, logout family revocation, tokenVersion bumps, and profile updates.
  *
  * CONNECTED SYSTEMS:
  * - apps/api/src/modules/auth/auth.controller.ts (calls AuthService methods)
+ * - apps/api/src/modules/auth/session.model.ts (persists hashed refresh sessions)
  * - apps/api/src/modules/users/user.repository.ts (reads and writes User documents in MongoDB)
  * - apps/api/src/lib/tokens.ts (signs and verifies JWT tokens)
  */
 
+import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import type {
   ChangePasswordInput,
   LoginInput,
   RegisterInput,
-  Role,
   UpdateProfileInput,
 } from '@roohae/shared';
 import { ApiError } from '../../lib/errors';
@@ -29,9 +31,14 @@ import {
 import { userRepository } from '../users/user.repository';
 import type { UserDocument } from '../users/user.model';
 import { activityService } from '../activity/activity.service';
-
+import { RefreshSessionModel } from './session.model';
 
 const BCRYPT_ROUNDS = 12;
+const REFRESH_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+function hashToken(token: string): string {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
 
 function issueTokens(user: UserDocument) {
   return {
@@ -41,7 +48,26 @@ function issueTokens(user: UserDocument) {
 }
 
 export class AuthService {
-  async register(input: RegisterInput) {
+  private async createSession(
+    user: UserDocument,
+    refreshToken: string,
+    scope: 'admin' | 'user',
+    familyId: string = crypto.randomUUID(),
+    userAgent?: string,
+  ): Promise<string> {
+    const tokenHash = hashToken(refreshToken);
+    await RefreshSessionModel.create({
+      userId: user._id,
+      tokenHash,
+      familyId,
+      scope,
+      expiresAt: new Date(Date.now() + REFRESH_TTL_MS),
+      userAgent,
+    });
+    return tokenHash;
+  }
+
+  async register(input: RegisterInput, scope: 'admin' | 'user' = 'user', userAgent?: string) {
     const existing = await userRepository.findByEmail(input.email);
     if (existing) throw ApiError.conflict('An account with this email already exists');
 
@@ -55,10 +81,11 @@ export class AuthService {
 
     await activityService.log(user.id, 'user', 'auth.register', 'user', user.id);
     const tokens = issueTokens(user);
+    await this.createSession(user, tokens.refreshToken, scope, crypto.randomUUID(), userAgent);
     return { user: user.toJSON(), accessToken: tokens.accessToken, refreshToken: tokens.refreshToken };
   }
 
-  async login(input: LoginInput) {
+  async login(input: LoginInput, scope: 'admin' | 'user' = 'user', userAgent?: string) {
     const user = await userRepository.findByEmail(input.email, true);
     if (!user || !(await bcrypt.compare(input.password, user.passwordHash))) {
       throw ApiError.unauthorized('Invalid email or password');
@@ -70,18 +97,57 @@ export class AuthService {
 
     await activityService.log(user.id, user.role, 'auth.login', 'user', user.id);
     const tokens = issueTokens(user);
+    await this.createSession(user, tokens.refreshToken, scope, crypto.randomUUID(), userAgent);
     return { user: user.toJSON(), accessToken: tokens.accessToken, refreshToken: tokens.refreshToken };
   }
 
-  async refresh(refreshToken: string) {
+  async refresh(refreshToken: string, scope: 'admin' | 'user' = 'user', userAgent?: string) {
     const payload = verifyRefreshToken(refreshToken);
     const user = await userRepository.findByIdWithSecrets(payload.sub);
     if (!user || !user.isActive) throw ApiError.unauthorized('Account unavailable');
     if ((user.tokenVersion ?? 0) !== payload.tv) {
       throw ApiError.unauthorized('Session has been revoked');
     }
+
+    const tokenHash = hashToken(refreshToken);
+    const session = await RefreshSessionModel.findOne({ tokenHash }).exec();
+    if (!session) {
+      throw ApiError.unauthorized('Refresh session not found or expired');
+    }
+    if (session.revokedAt || session.expiresAt.getTime() <= Date.now()) {
+      // Reuse of a rotated/logged-out token revokes the entire session family.
+      await RefreshSessionModel.updateMany(
+        { familyId: session.familyId, revokedAt: { $exists: false } },
+        { $set: { revokedAt: new Date() } },
+      ).exec();
+      throw ApiError.unauthorized('Session has expired or been revoked');
+    }
+
     const tokens = issueTokens(user);
+    const newHash = await this.createSession(
+      user,
+      tokens.refreshToken,
+      session.scope ?? scope,
+      session.familyId,
+      userAgent,
+    );
+
+    session.revokedAt = new Date();
+    session.replacedByHash = newHash;
+    await session.save();
+
     return { accessToken: tokens.accessToken, refreshToken: tokens.refreshToken };
+  }
+
+  async logout(refreshToken?: string): Promise<void> {
+    if (!refreshToken) return;
+    const tokenHash = hashToken(refreshToken);
+    const session = await RefreshSessionModel.findOne({ tokenHash }).exec();
+    if (!session) return;
+    await RefreshSessionModel.updateMany(
+      { familyId: session.familyId, revokedAt: { $exists: false } },
+      { $set: { revokedAt: new Date() } },
+    ).exec();
   }
 
   async me(userId: string) {
@@ -99,7 +165,7 @@ export class AuthService {
     return user.toJSON();
   }
 
-  async changePassword(userId: string, input: ChangePasswordInput) {
+  async changePassword(userId: string, input: ChangePasswordInput, scope: 'admin' | 'user' = 'user') {
     const user = await userRepository.findByIdWithSecrets(userId);
     if (!user) throw ApiError.notFound('User');
     if (!(await bcrypt.compare(input.currentPassword, user.passwordHash))) {
@@ -108,7 +174,13 @@ export class AuthService {
     user.passwordHash = await bcrypt.hash(input.newPassword, BCRYPT_ROUNDS);
     user.tokenVersion = (user.tokenVersion ?? 0) + 1; // revoke existing sessions
     await user.save();
+    await RefreshSessionModel.updateMany(
+      { userId: user._id, revokedAt: { $exists: false } },
+      { $set: { revokedAt: new Date() } },
+    ).exec();
+
     const tokens = issueTokens(user);
+    await this.createSession(user, tokens.refreshToken, scope);
     return { accessToken: tokens.accessToken, refreshToken: tokens.refreshToken };
   }
 }

@@ -103,6 +103,7 @@ export function useCreateProject() {
     mutationFn: async (input: {
       templateId: string;
       title?: string;
+      clientRequestId?: string;
       document?: DesignDocument;
       thumbnail?: string;
     }) => (await api.post<Envelope<Project>>('/projects', input)).data.data,
@@ -171,6 +172,32 @@ export function useUploadReplacement() {
       const form = new FormData();
       form.append('file', file);
       return (await api.post<Envelope<Asset[]>>('/assets/replacements', form)).data.data;
+    },
+    onError,
+  });
+}
+
+export function useUploadGeneratedAsset() {
+  return useMutation({
+    mutationFn: async ({
+      blob,
+      fileName,
+      purpose,
+      projectId,
+      templateId,
+    }: {
+      blob: Blob;
+      fileName: string;
+      purpose?: string;
+      projectId?: string;
+      templateId?: string;
+    }) => {
+      const form = new FormData();
+      form.append('file', blob, fileName);
+      if (purpose) form.append('purpose', purpose);
+      if (projectId) form.append('projectId', projectId);
+      if (templateId) form.append('templateId', templateId);
+      return (await api.post<Envelope<Asset>>('/assets/generated', form)).data.data;
     },
     onError,
   });

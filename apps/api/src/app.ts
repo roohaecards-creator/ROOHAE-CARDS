@@ -4,24 +4,30 @@
  *
  * MAIN RESPONSIBILITY:
  * Configures Helmet security headers, CORS origins, gzip compression, JSON body limits (30mb for canvas documents),
- * API rate limiting, local upload static file hosting, /health check, and root /api/v1 router mounting.
+ * API rate limiting, GridFS-backed legacy /uploads compatibility routing, /health check, and /api/v1 router mounting.
  *
  * CONNECTED SYSTEMS:
  * - apps/api/src/server.ts (invokes createApp() to instantiate server)
  * - apps/api/src/routes.ts (mounts /api/v1 route tree)
+ * - apps/api/src/storage/gridfs.storage.ts (streams GridFS objects)
  * - apps/admin & apps/user (clients connecting through CORS and rate limit gates)
  */
 
-import path from 'node:path';
 import compression from 'compression';
 import cookieParser from 'cookie-parser';
 import cors from 'cors';
-import express, { type Express } from 'express';
+import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
 import { env } from './config/env';
+import { ApiError } from './lib/errors';
+import { asyncHandler } from './lib/http';
 import { errorHandler, notFoundHandler } from './middlewares/error.middleware';
+import { AssetModel } from './modules/assets/asset.model';
+import { streamAssetContent } from './modules/assets/assets.routes';
+import { FontModel } from './modules/fonts/font.model';
 import { apiRouter } from './routes';
+import { getStorage } from './storage';
 
 // EXPRESS APPLICATION FACTORY:
 // Constructs and configures the Express web application with all security and routing middleware.
@@ -48,17 +54,59 @@ export function createApp(): Express {
     rateLimit({ windowMs: 60_000, limit: 600, standardHeaders: 'draft-7', legacyHeaders: false }),
   );
 
-  // Local storage driver: serve originals statically. R2 serves its own URLs.
-  if (env.STORAGE_DRIVER === 'local') {
-    app.use(
-      '/uploads',
-      express.static(path.resolve(process.cwd(), env.LOCAL_UPLOAD_DIR), {
-        immutable: true,
-        maxAge: '365d',
-        fallthrough: false,
-      }),
-    );
-  }
+  // Backward-compatible /uploads/* resolver backed strictly by MongoDB GridFS (no local filesystem reads).
+  app.get(
+    '/uploads/*',
+    asyncHandler(async (req: Request, res: Response, next: NextFunction) => {
+      const storageKey = decodeURIComponent(req.path.replace(/^\/uploads\//, ''));
+      if (!storageKey || storageKey.includes('..')) {
+        throw ApiError.notFound('File');
+      }
+
+      const asset = await AssetModel.findOne({
+        $or: [{ key: storageKey }, { 'variants.key': storageKey }],
+      }).exec();
+
+      if (asset) {
+        const variant = asset.variants.find((v) => v.key === storageKey)?.name;
+        await streamAssetContent(req, res, next, asset, variant);
+        return;
+      }
+
+      const storage = getStorage();
+      const font = await FontModel.findOne({ 'faces.key': storageKey }).exec();
+      const fontFace = font?.faces.find((f) => f.key === storageKey);
+      const fileInfo = fontFace?.gridFsFileId
+        ? await storage.findFileById(fontFace.gridFsFileId)
+        : await storage.findFileByKey(storageKey);
+
+      if (!fileInfo) {
+        throw ApiError.notFound('File');
+      }
+
+      const etag = fileInfo.sha256 ? `"${fileInfo.sha256}"` : undefined;
+      if (etag && req.headers['if-none-match'] === etag) {
+        res.setHeader('ETag', etag);
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+        res.status(304).end();
+        return;
+      }
+
+      res.setHeader('Content-Type', fontFace?.mimeType || fileInfo.contentType);
+      res.setHeader('Content-Length', String(fileInfo.sizeBytes));
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      if (etag) res.setHeader('ETag', etag);
+
+      const stream = storage.openDownloadStream(fileInfo.fileId);
+      stream.on('error', (err) => {
+        if (!res.headersSent) next(err);
+        else res.destroy(err);
+      });
+      stream.pipe(res);
+    }),
+  );
 
   app.get('/health', (_req, res) => {
     res.json({ status: 'ok', uptime: process.uptime() });

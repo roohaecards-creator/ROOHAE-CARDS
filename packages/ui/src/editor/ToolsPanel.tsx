@@ -14,6 +14,7 @@
 
 import { useState, useCallback, useEffect, useRef } from 'react';
 import { ArrowLeft, Square, PenTool, Sticker, Type, Pencil, Highlighter, Eraser, Paintbrush, Sparkles, X, ChevronDown, Upload, Scissors } from 'lucide-react';
+import { toast } from 'sonner';
 import { cn } from '../lib/cn';
 import { Input } from '../components/basics';
 import { Slider } from '../components/controls';
@@ -82,11 +83,12 @@ function SignatureDrawPad({
   thickness: number;
   onColorChange: (c: string) => void;
   onThicknessChange: (t: number) => void;
-  onAddSignature: (dataUrl: string) => void;
+  onAddSignature: (blob: Blob) => Promise<void>;
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const isDrawing = useRef(false);
   const [hasDrawn, setHasDrawn] = useState(false);
+  const [saving, setSaving] = useState(false);
 
   const clearCanvas = useCallback(() => {
     const canvas = canvasRef.current;
@@ -143,11 +145,23 @@ function SignatureDrawPad({
     isDrawing.current = false;
   };
 
-  const handleAdd = () => {
+  const handleAdd = async () => {
     const canvas = canvasRef.current;
-    if (!canvas || !hasDrawn) return;
-    const dataUrl = canvas.toDataURL('image/png');
-    onAddSignature(dataUrl);
+    if (!canvas || !hasDrawn || saving) return;
+    setSaving(true);
+    try {
+      const blob = await new Promise<Blob>((resolve, reject) => {
+        canvas.toBlob(
+          (b) => (b ? resolve(b) : reject(new Error('Failed to capture signature image'))),
+          'image/png',
+        );
+      });
+      await onAddSignature(blob);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to save signature');
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -227,16 +241,16 @@ function SignatureDrawPad({
       <div className="pt-2">
         <button
           type="button"
-          onClick={handleAdd}
-          disabled={!hasDrawn}
+          onClick={() => void handleAdd()}
+          disabled={!hasDrawn || saving}
           className={cn(
             'w-full py-3 rounded-xl text-white font-bold text-sm shadow-md transition-all active:scale-[0.98]',
-            hasDrawn
+            hasDrawn && !saving
               ? 'bg-[#8B5CF6] hover:bg-[#7C3AED] cursor-pointer'
               : 'bg-slate-300 cursor-not-allowed opacity-60'
           )}
         >
-          Add signature
+          {saving ? 'Uploading signature…' : 'Add signature'}
         </button>
       </div>
     </div>
@@ -259,6 +273,7 @@ export function ToolsPanel({ editor }: { editor: RoohaeEditor | null }) {
   const [sigFont, setSigFont] = useState('Dancing Script');
   const [sigColor, setSigColor] = useState('#000000');
   const [sigSave, setSigSave] = useState(true);
+  const [sigUploading, setSigUploading] = useState(false);
 
   // Load Google fonts for signatures dynamically
   useEffect(() => {
@@ -522,8 +537,9 @@ export function ToolsPanel({ editor }: { editor: RoohaeEditor | null }) {
             thickness={thickness}
             onColorChange={setSelectedColor}
             onThicknessChange={setThickness}
-            onAddSignature={(dataUrl) => {
-              editor?.addImage(dataUrl);
+            onAddSignature={async (blob) => {
+              if (!editor) return;
+              await editor.addUploadedSignature(blob, 'drawn-signature.png');
             }}
           />
         )}
@@ -535,30 +551,31 @@ export function ToolsPanel({ editor }: { editor: RoohaeEditor | null }) {
             </div>
             <div>
               <p className="text-sm font-bold text-[#1F1F1F]">Upload signature image</p>
-              <p className="text-xs text-slate-400 mt-1">PNG, JPG or SVG with transparent background</p>
+              <p className="text-xs text-slate-400 mt-1">PNG, JPG, WEBP or SVG with transparent background</p>
             </div>
             <button
+              disabled={sigUploading}
               onClick={() => {
                 const input = document.createElement('input');
                 input.type = 'file';
-                input.accept = 'image/*';
-                input.onchange = (e: any) => {
-                  const file = e.target.files?.[0];
-                  if (file) {
-                    const reader = new FileReader();
-                    reader.onload = (evt) => {
-                      if (evt.target?.result) {
-                        editor?.addImage(evt.target.result as string);
-                      }
-                    };
-                    reader.readAsDataURL(file);
+                input.accept = 'image/png,image/jpeg,image/webp,image/svg+xml';
+                input.onchange = async (e: any) => {
+                  const file = e.target.files?.[0] as File | undefined;
+                  if (!file || !editor) return;
+                  setSigUploading(true);
+                  try {
+                    await editor.addUploadedSignature(file, file.name);
+                  } catch (err) {
+                    toast.error(err instanceof Error ? err.message : 'Failed to upload signature');
+                  } finally {
+                    setSigUploading(false);
                   }
                 };
                 input.click();
               }}
-              className="px-4 py-2 rounded-xl bg-[#8B5CF6] text-white text-xs font-bold shadow-sm hover:bg-[#7C3AED] transition-colors"
+              className="px-4 py-2 rounded-xl bg-[#8B5CF6] text-white text-xs font-bold shadow-sm hover:bg-[#7C3AED] transition-colors disabled:opacity-60"
             >
-              Browse file
+              {sigUploading ? 'Uploading…' : 'Browse file'}
             </button>
           </div>
         )}

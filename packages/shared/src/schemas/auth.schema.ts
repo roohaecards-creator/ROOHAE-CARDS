@@ -35,9 +35,9 @@ export const registerSchema = z.object({
 });
 
 // VALIDATION SCHEMA: REFRESH TOKEN
-// Validates token payload on POST /api/auth/refresh.
+// Validates token payload on POST /api/auth/refresh (optional when sent via HttpOnly cookie).
 export const refreshSchema = z.object({
-  refreshToken: z.string().min(1),
+  refreshToken: z.string().min(1).optional(),
 });
 
 // VALIDATION SCHEMA: CHANGE PASSWORD

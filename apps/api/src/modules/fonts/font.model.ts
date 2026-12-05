@@ -18,6 +18,9 @@ export interface FontFaceDoc {
   weight: number;
   style: 'normal' | 'italic';
   key: string;
+  gridFsFileId?: string;
+  sha256?: string;
+  mimeType?: string;
   format: 'opentype' | 'truetype' | 'woff' | 'woff2';
   sizeBytes: number;
 }
@@ -39,6 +42,9 @@ const faceSchema = new Schema<FontFaceDoc>(
     weight: { type: Number, required: true },
     style: { type: String, enum: ['normal', 'italic'], required: true },
     key: { type: String, required: true },
+    gridFsFileId: { type: String },
+    sha256: { type: String },
+    mimeType: { type: String },
     format: { type: String, enum: ['opentype', 'truetype', 'woff', 'woff2'], required: true },
     sizeBytes: { type: Number, required: true },
   },

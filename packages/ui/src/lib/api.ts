@@ -1,78 +1,221 @@
 /**
  * FILE PURPOSE:
- * Central Axios API HTTP client factory and response interceptor pipeline.
+ * Central Axios API HTTP client factory with proactive & reactive single-flight token refresh.
  *
  * MAIN RESPONSIBILITY:
- * Automatically injects Bearer JWT access tokens on outgoing requests,
- * intercepts 401 Unauthorized responses to perform single-flight token rotation via POST /api/v1/auth/refresh,
- * and retries failed requests with new access tokens.
+ * Automatically injects Bearer JWT access tokens, proactively refreshes expiring tokens before
+ * requests fire, deduplicates concurrent 401 refresh calls via single-flight locking,
+ * uses HttpOnly refresh cookies with CSRF headers, preserves sessions on transient network/5xx
+ * errors, and exposes clean logout & keep-alive helpers.
  *
  * CONNECTED SYSTEMS:
- * - apps/admin/src/lib/api.ts (instantiates api client for admin console)
- * - apps/user/src/lib/api.ts (instantiates api client for user app)
- * - apps/api (target REST API server on /api/v1/*)
+ * - apps/admin/src/lib/api.ts
+ * - apps/user/src/lib/api.ts
+ * - apps/api/src/modules/auth/*
  */
 
-import axios, { AxiosError, type AxiosInstance } from 'axios';
+import axios, { AxiosError, type AxiosInstance, type InternalAxiosRequestConfig } from 'axios';
 import type { ApiFailure, AuthTokens } from '@roohae/shared';
 
 export interface TokenStore {
   getTokens(): AuthTokens | null;
   setTokens(tokens: AuthTokens | null): void;
   onSessionExpired(): void;
+  onTokensRefreshed?: (tokens: AuthTokens) => void;
+  scope?: 'user' | 'admin';
+}
+
+export interface RoohaeApiClient extends AxiosInstance {
+  /** Ensures a valid non-expiring access token (single-flight); returns null only on auth rejection. */
+  ensureFreshAccessToken(): Promise<AuthTokens | null>;
+  /** Revokes the refresh session on the backend and clears local state. */
+  logoutSession(): Promise<void>;
+}
+
+const REFRESH_LEEWAY_MS = 60_000;
+
+function decodeJwtExpMs(token: string): number | null {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3 || !parts[1]) return null;
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const pad = base64.length % 4 === 0 ? '' : '='.repeat(4 - (base64.length % 4));
+    const jsonStr =
+      typeof atob === 'function'
+        ? atob(base64 + pad)
+        : Buffer.from(base64 + pad, 'base64').toString('utf8');
+    const payload = JSON.parse(jsonStr) as { exp?: unknown };
+    return typeof payload.exp === 'number' ? payload.exp * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
+function isAuthEndpoint(url?: string): boolean {
+  if (!url) return false;
+  return (
+    url.includes('/auth/login') ||
+    url.includes('/auth/register') ||
+    url.includes('/auth/refresh') ||
+    url.includes('/auth/logout')
+  );
+}
+
+function extractTokensFromRefreshPayload(payload: unknown): AuthTokens | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const root = payload as Record<string, unknown>;
+  const data = (root.data ?? root) as Record<string, unknown>;
+  const nested = (data.tokens ?? data) as Record<string, unknown>;
+  const accessToken = nested.accessToken;
+  const refreshToken = nested.refreshToken;
+  if (typeof accessToken !== 'string' || !accessToken) return null;
+  return {
+    accessToken,
+    refreshToken: typeof refreshToken === 'string' ? refreshToken : '',
+  };
 }
 
 /**
- * Axios client with automatic access-token injection and single-flight
- * refresh-token rotation on 401.
+ * Axios client with proactive expiry refresh, single-flight concurrent 401
+ * refresh-token rotation, HttpOnly cookie credentials, and transient-error safety.
  */
-// API CLIENT FACTORY:
-// Constructs configured Axios instance with base URL set to /api/v1 and interceptors.
-export function createApiClient(baseURL: string, store: TokenStore): AxiosInstance {
-  const client = axios.create({ baseURL: `${baseURL.replace(/\/$/, '')}/api/v1` });
+export function createApiClient(baseURL: string, store: TokenStore): RoohaeApiClient {
+  const normalizedBase = baseURL.replace(/\/$/, '');
+  const scope = store.scope ?? 'user';
+  const client = axios.create({
+    baseURL: `${normalizedBase}/api/v1`,
+    withCredentials: true,
+  }) as RoohaeApiClient;
 
-  client.interceptors.request.use((config) => {
+  let refreshing: Promise<AuthTokens | null> | null = null;
+  let lastSessionRejection: unknown = null;
+
+  async function executeRefresh(): Promise<AuthTokens | null> {
+    const current = store.getTokens();
+    try {
+      const body = current?.refreshToken ? { refreshToken: current.refreshToken } : {};
+      const res = await axios.post(`${normalizedBase}/api/v1/auth/refresh`, body, {
+        withCredentials: true,
+        timeout: 15_000,
+        headers: {
+          'X-Roohae-CSRF': '1',
+          'X-Roohae-Scope': scope,
+        },
+      });
+      const next = extractTokensFromRefreshPayload(res.data);
+      if (!next) {
+        throw new Error('Malformed refresh response');
+      }
+      const merged: AuthTokens = {
+        accessToken: next.accessToken,
+        refreshToken: next.refreshToken || current?.refreshToken || '',
+      };
+      lastSessionRejection = null;
+      store.setTokens(merged);
+      store.onTokensRefreshed?.(merged);
+      return merged;
+    } catch (err) {
+      if (axios.isAxiosError(err)) {
+        const status = err.response?.status;
+        // Only clear & trigger session expiry when the server explicitly rejects the refresh session.
+        if (status === 401 || status === 403) {
+          lastSessionRejection = err;
+          store.setTokens(null);
+          store.onSessionExpired();
+          return null;
+        }
+      }
+      // Transient network disconnect, timeout, or 5xx error: preserve session state and propagate.
+      throw err;
+    }
+  }
+
+  function refreshTokensSingleFlight(): Promise<AuthTokens | null> {
+    refreshing ??= executeRefresh().finally(() => {
+      refreshing = null;
+    });
+    return refreshing;
+  }
+
+  client.ensureFreshAccessToken = async () => {
     const tokens = store.getTokens();
+    if (!tokens?.accessToken) {
+      return refreshTokensSingleFlight();
+    }
+    const expMs = decodeJwtExpMs(tokens.accessToken);
+    if (expMs !== null && expMs - Date.now() <= REFRESH_LEEWAY_MS) {
+      return refreshTokensSingleFlight();
+    }
+    return tokens;
+  };
+
+  client.logoutSession = async () => {
+    const current = store.getTokens();
+    try {
+      const body = current?.refreshToken ? { refreshToken: current.refreshToken } : {};
+      await axios.post(`${normalizedBase}/api/v1/auth/logout`, body, {
+        withCredentials: true,
+        timeout: 10_000,
+        headers: {
+          'X-Roohae-CSRF': '1',
+          'X-Roohae-Scope': scope,
+        },
+      });
+    } catch {
+      // Even if network is unreachable during sign out, proceed to clear client session.
+    }
+  };
+
+  client.interceptors.request.use(async (config: InternalAxiosRequestConfig) => {
+    config.withCredentials = true;
+    config.headers.set('X-Roohae-Scope', scope);
+    if (isAuthEndpoint(config.url)) {
+      if (config.url?.includes('/auth/refresh') || config.url?.includes('/auth/logout')) {
+        config.headers.set('X-Roohae-CSRF', '1');
+      }
+      return config;
+    }
+
+    let tokens = store.getTokens();
     if (tokens?.accessToken) {
-      config.headers.Authorization = `Bearer ${tokens.accessToken}`;
+      const expMs = decodeJwtExpMs(tokens.accessToken);
+      if (expMs !== null && expMs - Date.now() <= REFRESH_LEEWAY_MS) {
+        let fresh: AuthTokens | null = null;
+        try {
+          fresh = await refreshTokensSingleFlight();
+        } catch {
+          // Transient network/5xx error during proactive refresh: proceed with current token.
+          fresh = tokens;
+        }
+        if (!fresh) {
+          throw lastSessionRejection ?? new AxiosError('Session expired', 'ERR_SESSION_EXPIRED', config);
+        }
+        tokens = fresh;
+      }
+    }
+
+    if (tokens?.accessToken) {
+      config.headers.set('Authorization', `Bearer ${tokens.accessToken}`);
     }
     return config;
   });
 
-  let refreshing: Promise<AuthTokens | null> | null = null;
-
-  async function refreshTokens(): Promise<AuthTokens | null> {
-    const tokens = store.getTokens();
-    if (!tokens?.refreshToken) return null;
-    try {
-      // FRONTEND → API CONNECTIVITY:
-      // Sends refresh token to POST /api/v1/auth/refresh to exchange for new access and refresh tokens.
-      const { data } = await axios.post<{ success: true; data: { tokens: AuthTokens } }>(
-        `${baseURL.replace(/\/$/, '')}/api/v1/auth/refresh`,
-        { refreshToken: tokens.refreshToken },
-      );
-      store.setTokens(data.data.tokens);
-      return data.data.tokens;
-    } catch {
-      store.setTokens(null);
-      store.onSessionExpired();
-      return null;
-    }
-  }
-
   client.interceptors.response.use(
     (res) => res,
     async (error: AxiosError) => {
-      const original = error.config;
+      const original = error.config as (InternalAxiosRequestConfig & { _retried?: boolean }) | undefined;
       const status = error.response?.status;
-      if (status === 401 && original && !(original as { _retried?: boolean })._retried) {
-        (original as { _retried?: boolean })._retried = true;
-        refreshing ??= refreshTokens().finally(() => {
-          refreshing = null;
-        });
-        const tokens = await refreshing;
-        if (tokens) {
-          original.headers.Authorization = `Bearer ${tokens.accessToken}`;
+
+      if (
+        status === 401 &&
+        original &&
+        !original._retried &&
+        !isAuthEndpoint(original.url)
+      ) {
+        original._retried = true;
+        const tokens = await refreshTokensSingleFlight();
+        if (tokens?.accessToken) {
+          original.headers.set('Authorization', `Bearer ${tokens.accessToken}`);
           return client(original);
         }
       }
@@ -83,19 +226,27 @@ export function createApiClient(baseURL: string, store: TokenStore): AxiosInstan
   return client;
 }
 
-/** Extract a human-readable message from any API error. */
+/** Extract a human-readable message from any API error, distinguishing auth vs network vs server failures. */
 export function apiErrorMessage(error: unknown): string {
   if (axios.isAxiosError(error)) {
-    const body = error.response?.data as ApiFailure | undefined;
+    if (!error.response || error.code === 'ERR_NETWORK' || error.code === 'ECONNABORTED') {
+      return 'Connection lost. Your work is safe locally — check your network and retry.';
+    }
+    const status = error.response.status;
+    const body = error.response.data as ApiFailure | undefined;
     if (body && body.success === false) {
       const details = body.error.details;
       if (Array.isArray(details) && details.length > 0) {
         const first = details[0] as { message?: string };
         if (first?.message) return first.message;
       }
+      if (status >= 500) {
+        return 'Server temporarily unavailable. Your changes are preserved — please try again.';
+      }
       return body.error.message;
     }
-    if (error.code === 'ERR_NETWORK') return 'Cannot reach the server. Is the API running?';
+    if (status === 403) return 'You do not have permission to perform this action.';
+    if (status >= 500) return 'Server temporarily unavailable. Please try again.';
   }
   return error instanceof Error ? error.message : 'Something went wrong';
 }

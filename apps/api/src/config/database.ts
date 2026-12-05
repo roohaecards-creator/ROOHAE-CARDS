@@ -14,6 +14,7 @@
 import mongoose from 'mongoose';
 import { env } from './env';
 import { logger } from '../lib/logger';
+import { ensureStorageReady } from '../storage';
 
 // DATABASE CONNECTION:
 // Establishes primary Mongoose MongoDB client connection with a connection pool size of 20.
@@ -28,6 +29,8 @@ export async function connectDatabase(): Promise<void> {
     maxPoolSize: 20,
     serverSelectionTimeoutMS: 10_000,
   });
+
+  await ensureStorageReady();
 }
 
 export async function disconnectDatabase(): Promise<void> {

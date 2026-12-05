@@ -31,6 +31,7 @@ import { ExportService, loadFonts, type RoohaeEditor } from '@roohae/editor-sdk'
 import {
   apiErrorMessage,
   Button,
+  clearEditorRecoveryDraft,
   Dialog,
   DialogContent,
   DropdownMenu,
@@ -39,8 +40,13 @@ import {
   DropdownMenuTrigger,
   EditorSkeleton,
   EditorWorkspace,
+  loadEditorRecoveryDraft,
+  saveEditorRecoveryDraft,
+  SessionRecoveryDialog,
+  useSessionKeepAlive,
   type SaveStatus,
 } from '@roohae/ui';
+import { api, useAuthStore } from '@/lib/api';
 import {
   useCreateProject,
   useFonts,
@@ -48,6 +54,7 @@ import {
   useResolveAssets,
   useSaveProject,
   useTemplate,
+  useUploadGeneratedAsset,
   useUploadReplacement,
 } from '@/lib/queries';
 
@@ -63,6 +70,13 @@ export function ProjectEditor({
   const [projectId, setProjectId] = useState(initialProjectId);
   const projectIdRef = useRef(projectId);
   projectIdRef.current = projectId;
+  const draftClientRequestIdRef = useRef(
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `req-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+  );
+  const { user, sessionExpired, setSession, clear } = useAuthStore();
+  useSessionKeepAlive(api, !sessionExpired);
 
   const { data: project, isLoading: projectLoading } = useProject(projectId);
   // Draft sessions load the published template instead.
@@ -73,9 +87,27 @@ export function ProjectEditor({
   const createMutation = useCreateProject();
   const saveMutation = useSaveProject(projectId);
   const uploadReplacementMutation = useUploadReplacement();
+  const uploadGeneratedMutation = useUploadGeneratedAsset();
 
-  const sourceDoc = project?.document ?? template?.document;
-  const sourceTitle = project?.title ?? template?.title ?? '';
+  const rawSourceDoc = project?.document ?? template?.document;
+  const recoveryKey = projectId ?? (templateId ? `draft:${templateId}` : '');
+  const recoveredDraft = useMemo(
+    () => (recoveryKey ? loadEditorRecoveryDraft(recoveryKey) : null),
+    [recoveryKey],
+  );
+  const useRecovered = Boolean(
+    recoveredDraft &&
+      (!project?.updatedAt || recoveredDraft.savedAt > new Date(project.updatedAt).getTime()),
+  );
+  const sourceDoc = useRecovered ? recoveredDraft!.document : rawSourceDoc;
+  const sourceTitle = (useRecovered ? recoveredDraft!.title : undefined) ?? project?.title ?? template?.title ?? '';
+  const recoveryNoticeShown = useRef(false);
+  useEffect(() => {
+    if (useRecovered && !recoveryNoticeShown.current) {
+      recoveryNoticeShown.current = true;
+      toast.info('Restored unsaved changes from local recovery');
+    }
+  }, [useRecovered]);
 
   /* ------------------------------------------------ readiness gate */
 
@@ -135,7 +167,10 @@ export function ProjectEditor({
 
   const editorRef = useRef<RoohaeEditor | null>(null);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [saveStatus, setSaveStatus] = useState<SaveStatus>('saved');
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const persistingRef = useRef(false);
+  const pendingSaveRef = useRef<{ manual?: boolean; withThumbnail?: boolean } | null>(null);
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>(useRecovered ? 'dirty' : 'saved');
   const [title, setTitle] = useState('');
   const titleInitialized = useRef(false);
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -154,48 +189,83 @@ export function ProjectEditor({
   titleRef.current = title;
   const templateIdRef = useRef(templateId);
   templateIdRef.current = templateId;
+  const recoveryKeyRef = useRef(recoveryKey);
+  recoveryKeyRef.current = recoveryKey;
 
-  /** Manual Save (creates the project) or autosave update. */
+  /** Manual Save (creates the project) or autosave update with concurrency & recovery guards. */
   const persist = useCallback(
     async (opts: { manual?: boolean; withThumbnail?: boolean } = {}) => {
       const editor = editorRef.current;
       if (!editor) return;
 
-      // Draft session: ONLY a manual Save may create the project.
-      if (!projectIdRef.current) {
-        if (!opts.manual) return;
-        setSaveStatus('saving');
-        try {
+      const docSnapshot = editor.getDocument();
+      if (recoveryKeyRef.current) {
+        saveEditorRecoveryDraft(recoveryKeyRef.current, {
+          title: titleRef.current,
+          document: docSnapshot,
+          savedAt: Date.now(),
+        });
+      }
+
+      if (persistingRef.current) {
+        pendingSaveRef.current = {
+          manual: Boolean(pendingSaveRef.current?.manual || opts.manual),
+          withThumbnail: Boolean(pendingSaveRef.current?.withThumbnail || opts.withThumbnail),
+        };
+        return;
+      }
+
+      persistingRef.current = true;
+      if (retryTimer.current) {
+        clearTimeout(retryTimer.current);
+        retryTimer.current = null;
+      }
+
+      try {
+        // Draft session: ONLY a manual Save may create the project.
+        if (!projectIdRef.current) {
+          if (!opts.manual) return;
+          setSaveStatus('saving');
           const created = await createMutation.mutateAsync({
             templateId: templateIdRef.current!,
             title: titleRef.current || undefined,
-            document: editor.getDocument(),
+            clientRequestId: draftClientRequestIdRef.current,
+            document: docSnapshot,
             thumbnail: editor.getThumbnail(),
           });
+          clearEditorRecoveryDraft(recoveryKeyRef.current);
           setProjectId(created.id);
           // Swap the URL in place — no remount, same editor instance.
           window.history.replaceState(null, '', `/editor/${created.id}`);
           setSaveStatus('saved');
           toast.success('Saved — your design is now in My Designs');
-        } catch (err) {
-          setSaveStatus('error');
-          toast.error(apiErrorMessage(err));
+          return;
         }
-        return;
-      }
 
-      setSaveStatus('saving');
-      try {
+        setSaveStatus('saving');
         await saveMutation.mutateAsync({
           title: titleRef.current || undefined,
-          document: editor.getDocument(),
+          document: docSnapshot,
           ...(opts.withThumbnail ? { thumbnail: editor.getThumbnail() } : {}),
         });
+        clearEditorRecoveryDraft(recoveryKeyRef.current);
         setSaveStatus('saved');
         if (opts.manual) toast.success('Design saved');
       } catch (err) {
         setSaveStatus('error');
         toast.error(apiErrorMessage(err));
+        const status = (err as { response?: { status?: number } })?.response?.status;
+        // Retry automatically on transient network/5xx errors once back online.
+        if (projectIdRef.current && (!status || status >= 500) && !useAuthStore.getState().sessionExpired) {
+          retryTimer.current = setTimeout(() => void persist(), 5000);
+        }
+      } finally {
+        persistingRef.current = false;
+        const queued = pendingSaveRef.current;
+        pendingSaveRef.current = null;
+        if (queued) {
+          void persist(queued);
+        }
       }
     },
     [createMutation, saveMutation],
@@ -203,18 +273,33 @@ export function ProjectEditor({
 
   const scheduleAutosave = useCallback(() => {
     setSaveStatus('dirty');
+    const editor = editorRef.current;
+    if (editor && recoveryKeyRef.current) {
+      saveEditorRecoveryDraft(recoveryKeyRef.current, {
+        title: titleRef.current,
+        document: editor.getDocument(),
+        savedAt: Date.now(),
+      });
+    }
     // Autosave activates only AFTER the first manual save.
     if (!projectIdRef.current) return;
     if (saveTimer.current) clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(() => void persist(), AUTOSAVE_INTERVAL_MS);
   }, [persist]);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    const onOnline = () => {
+      if (projectIdRef.current && saveStatus === 'error') {
+        void persist();
+      }
+    };
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('online', onOnline);
       if (saveTimer.current) clearTimeout(saveTimer.current);
-    },
-    [],
-  );
+      if (retryTimer.current) clearTimeout(retryTimer.current);
+    };
+  }, [persist, saveStatus]);
 
   /* ------------------------------------------------ preview & export */
 
@@ -288,6 +373,17 @@ export function ProjectEditor({
           router.push(projectIdRef.current ? '/projects' : '/dashboard');
         }}
         resolveAsset={resolveAsset}
+        uploadGeneratedAsset={async (blob, fileName, purpose) => {
+          const asset = await uploadGeneratedMutation.mutateAsync({
+            blob,
+            fileName,
+            purpose,
+            projectId: projectIdRef.current,
+            templateId: templateIdRef.current,
+          });
+          uploadedRef.current.set(asset.id, asset.url);
+          return { id: asset.id, url: asset.url };
+        }}
         onDocumentChange={scheduleAutosave}
         onReady={(editor) => {
           editorRef.current = editor;
@@ -465,6 +561,20 @@ export function ProjectEditor({
           </div>
         </DialogContent>
       </Dialog>
+
+      <SessionRecoveryDialog
+        open={sessionExpired && Boolean(user?.email)}
+        email={user?.email ?? ''}
+        apiClient={api}
+        onRestored={(restoredUser, tokens) => {
+          setSession(restoredUser as any, tokens);
+          if (projectIdRef.current) void persist();
+        }}
+        onDiscardAndLogin={() => {
+          clear();
+          router.replace('/login');
+        }}
+      />
     </>
   );
 }

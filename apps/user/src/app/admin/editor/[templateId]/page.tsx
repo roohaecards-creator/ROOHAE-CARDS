@@ -24,6 +24,7 @@ import {
   apiErrorMessage,
   Badge,
   Button,
+  clearEditorRecoveryDraft,
   Dialog,
   DialogContent,
   DropdownMenu,
@@ -32,8 +33,13 @@ import {
   DropdownMenuTrigger,
   EditorSkeleton,
   EditorWorkspace,
+  loadEditorRecoveryDraft,
+  saveEditorRecoveryDraft,
+  SessionRecoveryDialog,
+  useSessionKeepAlive,
   type SaveStatus,
 } from '@roohae/ui';
+import { api, useAuthStore } from '@/lib/api';
 import {
   AUTOSAVE_INTERVAL_MS,
   collectAssetIds,
@@ -50,6 +56,7 @@ import {
   useSetTemplateStatus,
   useTemplate,
   useUploadAssets,
+  useUploadGeneratedAsset,
 } from '@/lib/admin-queries';
 
 export default function TemplateEditorPage({
@@ -59,6 +66,8 @@ export default function TemplateEditorPage({
 }) {
   const { templateId } = use(params);
   const router = useRouter();
+  const { user, sessionExpired, setSession, clear } = useAuthStore();
+  useSessionKeepAlive(api, !sessionExpired);
 
   const { data: template, isLoading } = useTemplate(templateId);
   const { data: fonts } = useFonts();
@@ -73,6 +82,7 @@ export default function TemplateEditorPage({
     isFetchingNextPage,
   } = useInfiniteAssets({ search: assetSearch, kind: assetKind, sort: assetSort });
   const uploadMutation = useUploadAssets();
+  const uploadGeneratedMutation = useUploadGeneratedAsset();
   const saveMutation = useSaveTemplate(templateId);
   const statusMutation = useSetTemplateStatus();
 
@@ -103,7 +113,18 @@ export default function TemplateEditorPage({
 
   const editorRef = useRef<RoohaeEditor | null>(null);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [saveStatus, setSaveStatus] = useState<SaveStatus>('saved');
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const persistingRef = useRef(false);
+  const pendingThumbRef = useRef<boolean | null>(null);
+  const recoveryKey = `admin-tpl:${templateId}`;
+  const recoveredDraft = useMemo(() => loadEditorRecoveryDraft(recoveryKey), [recoveryKey]);
+  const useRecovered = Boolean(
+    recoveredDraft &&
+      template?.updatedAt &&
+      recoveredDraft.savedAt > new Date(template.updatedAt).getTime(),
+  );
+  const activeDocument = useRecovered ? recoveredDraft!.document : template?.document;
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>(useRecovered ? 'dirty' : 'saved');
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewUrls, setPreviewUrls] = useState<string[]>([]);
   const [previewFlipped, setPreviewFlipped] = useState(false);
@@ -111,8 +132,13 @@ export default function TemplateEditorPage({
   const [title, setTitle] = useState('');
 
   useEffect(() => {
-    if (template) setTitle(template.title);
-  }, [template]);
+    if (useRecovered) {
+      setTitle(recoveredDraft!.title);
+      toast.info('Restored unsaved template changes from local recovery');
+    } else if (template) {
+      setTitle(template.title);
+    }
+  }, [template, useRecovered, recoveredDraft]);
 
   const browsedAssets = useMemo(
     () => assetPages?.pages.flatMap((p) => p.items) ?? [],
@@ -136,34 +162,77 @@ export default function TemplateEditorPage({
     async (withThumbnail = false) => {
       const editor = editorRef.current;
       if (!editor) return;
+      const docSnapshot = editor.getDocument();
+      saveEditorRecoveryDraft(recoveryKey, {
+        title,
+        document: docSnapshot,
+        savedAt: Date.now(),
+      });
+
+      if (persistingRef.current) {
+        pendingThumbRef.current = Boolean(pendingThumbRef.current || withThumbnail);
+        return;
+      }
+
+      persistingRef.current = true;
+      if (retryTimer.current) {
+        clearTimeout(retryTimer.current);
+        retryTimer.current = null;
+      }
+
       setSaveStatus('saving');
       try {
         await saveMutation.mutateAsync({
           title: title || undefined,
-          document: editor.getDocument(),
+          document: docSnapshot,
           ...(withThumbnail ? { thumbnail: editor.getThumbnail() } : {}),
         });
+        clearEditorRecoveryDraft(recoveryKey);
         setSaveStatus('saved');
       } catch (err) {
         setSaveStatus('error');
         toast.error(apiErrorMessage(err));
+        const status = (err as { response?: { status?: number } })?.response?.status;
+        if ((!status || status >= 500) && !useAuthStore.getState().sessionExpired) {
+          retryTimer.current = setTimeout(() => void persist(withThumbnail), 5000);
+        }
+      } finally {
+        persistingRef.current = false;
+        const queued = pendingThumbRef.current;
+        pendingThumbRef.current = null;
+        if (queued !== null) {
+          void persist(queued);
+        }
       }
     },
-    [saveMutation, title],
+    [saveMutation, title, recoveryKey],
   );
 
   const scheduleAutosave = useCallback(() => {
     setSaveStatus('dirty');
+    const editor = editorRef.current;
+    if (editor) {
+      saveEditorRecoveryDraft(recoveryKey, {
+        title,
+        document: editor.getDocument(),
+        savedAt: Date.now(),
+      });
+    }
     if (saveTimer.current) clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(() => void persist(), AUTOSAVE_INTERVAL_MS);
-  }, [persist]);
+  }, [persist, recoveryKey, title]);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    const onOnline = () => {
+      if (saveStatus === 'error') void persist();
+    };
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('online', onOnline);
       if (saveTimer.current) clearTimeout(saveTimer.current);
-    },
-    [],
-  );
+      if (retryTimer.current) clearTimeout(retryTimer.current);
+    };
+  }, [persist, saveStatus]);
 
   async function publish() {
     await persist(true);
@@ -228,7 +297,7 @@ export default function TemplateEditorPage({
     <>
     <EditorWorkspace
       mode="admin"
-      document={template.document}
+      document={activeDocument}
       title={title}
       onTitleChange={(t) => {
         setTitle(t);
@@ -239,6 +308,16 @@ export default function TemplateEditorPage({
         router.push('/admin/templates');
       }}
       resolveAsset={resolveAsset}
+      uploadGeneratedAsset={async (blob, fileName, purpose) => {
+        const asset = await uploadGeneratedMutation.mutateAsync({
+          blob,
+          fileName,
+          purpose,
+          templateId,
+        });
+        assetMapRef.current.set(asset.id, asset.url);
+        return { id: asset.id, url: asset.url };
+      }}
       onDocumentChange={scheduleAutosave}
       onReady={(editor) => {
         editorRef.current = editor;
@@ -377,6 +456,20 @@ export default function TemplateEditorPage({
         </div>
       </DialogContent>
     </Dialog>
+
+    <SessionRecoveryDialog
+      open={sessionExpired && Boolean(user?.email)}
+      email={user?.email ?? ''}
+      apiClient={api}
+      onRestored={(restoredUser, tokens) => {
+        setSession(restoredUser as any, tokens);
+        void persist();
+      }}
+      onDiscardAndLogin={() => {
+        clear();
+        router.replace('/login');
+      }}
+    />
     </>
   );
 }

@@ -53,6 +53,13 @@ export class ApiError extends Error {
     return new ApiError(413, 'PAYLOAD_TOO_LARGE', message);
   }
 
+  static serviceUnavailable(
+    message = 'Database storage is temporarily unavailable',
+    code = 'STORAGE_UNAVAILABLE',
+  ): ApiError {
+    return new ApiError(503, code, message);
+  }
+
   static internal(message = 'Something went wrong'): ApiError {
     return new ApiError(500, 'INTERNAL_ERROR', message);
   }

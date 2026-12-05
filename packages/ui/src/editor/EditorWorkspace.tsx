@@ -16,12 +16,17 @@
 
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { DesignDocument, Font } from '@roohae/shared';
-import { loadFonts, type EditorMode, type RoohaeEditor } from '@roohae/editor-sdk';
-import { useRoohaeEditor } from '@roohae/editor-sdk';
+import {
+  loadFonts,
+  useRoohaeEditor,
+  type DrawBrushType,
+  type EditorMode,
+  type GeneratedAssetPurpose,
+  type RoohaeEditor,
+} from '@roohae/editor-sdk';
 import { Skeleton } from '../components/basics';
 import { EditorTopBar, type SaveStatus } from './TopBar';
 import { EditorLeftSidebar, type AssetBrowserProps, type SidebarSection } from './LeftSidebar';
-import type { DrawBrushType } from '@roohae/editor-sdk';
 import { PropertiesPanel } from './PropertiesPanel';
 import { PagesBar } from './PagesBar';
 import { ContextMenu } from './ContextMenu';
@@ -35,6 +40,11 @@ export interface EditorWorkspaceProps {
   onBack: () => void;
   onPreview?: () => void;
   resolveAsset: (assetId: string) => string | undefined;
+  uploadGeneratedAsset?: (
+    blob: Blob,
+    fileName: string,
+    purpose?: GeneratedAssetPurpose,
+  ) => Promise<{ id: string; url: string }>;
   /** Called (debounce upstream) whenever the design changes — autosave hook. */
   onDocumentChange?: () => void;
   onReady?: (editor: RoohaeEditor) => void;
@@ -73,6 +83,7 @@ export function EditorWorkspace(props: EditorWorkspaceProps) {
     mode: props.mode,
     document: props.document,
     resolveAsset: props.resolveAsset,
+    uploadGeneratedAsset: props.uploadGeneratedAsset,
     onDocumentChange: props.onDocumentChange,
   });
 

@@ -106,6 +106,7 @@ export interface Template extends BaseEntity {
   unit: MeasurementUnit;
   orientation: Orientation;
   document: DesignDocument;
+  thumbnailAssetId?: string;
   thumbnailUrl?: string;
   /** Asset ids referenced by the document — used for integrity checks and prefetching. */
   assetIds: string[];
@@ -125,6 +126,7 @@ export interface Project extends BaseEntity {
   height: number;
   unit: MeasurementUnit;
   document: DesignDocument;
+  thumbnailAssetId?: string;
   thumbnailUrl?: string;
   lastEditedAt: string;
 }

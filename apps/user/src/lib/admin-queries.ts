@@ -258,6 +258,29 @@ export function useUploadAssets() {
   });
 }
 
+export function useUploadGeneratedAsset() {
+  return useMutation({
+    mutationFn: async ({
+      blob,
+      fileName,
+      purpose,
+      templateId,
+    }: {
+      blob: Blob;
+      fileName: string;
+      purpose?: string;
+      templateId?: string;
+    }) => {
+      const form = new FormData();
+      form.append('file', blob, fileName);
+      if (purpose) form.append('purpose', purpose);
+      if (templateId) form.append('templateId', templateId);
+      return (await api.post<Envelope<Asset>>('/assets/generated', form)).data.data;
+    },
+    onError,
+  });
+}
+
 export function useDeleteAsset() {
   const qc = useQueryClient();
   return useMutation({

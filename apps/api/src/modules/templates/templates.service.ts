@@ -34,12 +34,28 @@ import { TemplateModel, type TemplateDocument } from './template.model';
 import { CategoryModel } from '../categories/category.model';
 import { assetsService } from '../assets/assets.service';
 import { activityService } from '../activity/activity.service';
+import { getStorage } from '../../storage';
 
 const VALID_TRANSITIONS: Record<TemplateStatus, TemplateStatus[]> = {
   draft: ['published', 'archived'],
   published: ['draft', 'archived'],
   archived: ['draft'],
 };
+
+function serializeTemplateJson(
+  doc: TemplateDocument | Record<string, unknown>,
+): Record<string, unknown> {
+  const json =
+    typeof (doc as TemplateDocument).toJSON === 'function'
+      ? ((doc as TemplateDocument).toJSON() as Record<string, unknown>)
+      : { ...(doc as Record<string, unknown>) };
+  if (typeof json.thumbnailAssetId === 'string' && json.thumbnailAssetId) {
+    json.thumbnailUrl = getStorage().publicAssetUrl(json.thumbnailAssetId, {
+      variant: 'thumbnail',
+    });
+  }
+  return json;
+}
 
 export class TemplatesService {
   async create(adminId: string, input: CreateTemplateInput) {
@@ -59,7 +75,7 @@ export class TemplatesService {
     await activityService.log(adminId, 'admin', 'template.create', 'template', template.id, {
       title: template.title,
     });
-    return template.toJSON();
+    return serializeTemplateJson(template);
   }
 
   async update(adminId: string, id: string, input: UpdateTemplateInput) {
@@ -80,13 +96,17 @@ export class TemplatesService {
       template.markModified('document');
     }
     if (input.thumbnail) {
-      const asset = await assetsService.uploadDataUrl(adminId, input.thumbnail, `tpl-${template.id}`);
+      const asset = await assetsService.uploadDataUrl(adminId, input.thumbnail, `tpl-${template.id}`, {
+        actorRole: 'admin',
+        templateId: template.id,
+      });
+      template.thumbnailAssetId = asset.id;
       template.thumbnailUrl =
         asset.variants.find((v) => v.name === 'thumbnail')?.url ?? asset.url;
     }
 
     await template.save();
-    return template.toJSON();
+    return serializeTemplateJson(template);
   }
 
   async setStatus(adminId: string, id: string, status: TemplateStatus) {
@@ -106,7 +126,7 @@ export class TemplatesService {
     await activityService.log(adminId, 'admin', `template.${status}`, 'template', id, {
       title: template.title,
     });
-    return template.toJSON();
+    return serializeTemplateJson(template);
   }
 
   async duplicate(adminId: string, id: string) {
@@ -123,6 +143,7 @@ export class TemplatesService {
       unit: source.unit,
       orientation: source.orientation,
       document: structuredClone(source.document),
+      thumbnailAssetId: source.thumbnailAssetId,
       thumbnailUrl: source.thumbnailUrl,
       assetIds: [...source.assetIds],
       fontFamilies: [...source.fontFamilies],
@@ -130,7 +151,7 @@ export class TemplatesService {
       createdBy: adminId,
     });
     await activityService.log(adminId, 'admin', 'template.duplicate', 'template', copy.id);
-    return copy.toJSON();
+    return serializeTemplateJson(copy);
   }
 
   async remove(adminId: string, id: string) {
@@ -172,7 +193,7 @@ export class TemplatesService {
 
     return {
       items: items.map((t) => {
-        const json = t.toJSON() as Record<string, unknown>;
+        const json = serializeTemplateJson(t);
         const populated = json.categoryId as Record<string, unknown> | null;
         if (populated && typeof populated === 'object') {
           json.category = { ...populated, id: String(populated._id ?? populated.id) };
@@ -190,6 +211,10 @@ export class TemplatesService {
     if (!template) throw ApiError.notFound('Template');
     if (publishedOnly && template.status !== 'published') throw ApiError.notFound('Template');
     return template;
+  }
+
+  serialize(doc: TemplateDocument): Record<string, unknown> {
+    return serializeTemplateJson(doc);
   }
 }
 

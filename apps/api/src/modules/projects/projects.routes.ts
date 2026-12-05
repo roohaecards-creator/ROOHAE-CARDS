@@ -38,7 +38,7 @@ projectsRoutes.get(
   '/:id',
   asyncHandler(async (req: Request, res: Response) => {
     const project = await projectsService.getOwned(req.auth!.userId, req.params.id!);
-    ok(res, project.toJSON());
+    ok(res, projectsService.serialize(project, req.auth!.userId));
   }),
 );
 

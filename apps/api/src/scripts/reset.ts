@@ -3,17 +3,14 @@
  * Database teardown and administrative reset maintenance script.
  *
  * MAIN RESPONSIBILITY:
- * Safely wipes all MongoDB collections in non-production environments, cleans local uploads,
- * and re-seeds a fresh administrator account based on SEED_ADMIN_* environment variables.
+ * Safely wipes all MongoDB collections (including GridFS roohaeImages.files and roohaeImages.chunks)
+ * in non-production environments and re-seeds a fresh administrator account.
  *
  * CONNECTED SYSTEMS:
  * - MongoDB (drops all collections)
  * - apps/api/src/modules/users/user.model.ts (re-creates root admin)
  */
 
-import { promises as fs } from 'node:fs';
-
-import path from 'node:path';
 import bcrypt from 'bcryptjs';
 import mongoose from 'mongoose';
 import { connectDatabase, disconnectDatabase } from '../config/database';
@@ -42,23 +39,6 @@ async function main(): Promise<void> {
     role: 'admin',
   });
   logger.info(`Recreated admin account: ${admin.email}`);
-
-  if (env.STORAGE_DRIVER === 'local') {
-    const uploadsDir = path.resolve(process.cwd(), env.LOCAL_UPLOAD_DIR);
-    async function clearFiles(dirPath: string) {
-      const entries = await fs.readdir(dirPath, { withFileTypes: true }).catch(() => []);
-      for (const entry of entries) {
-        const fullPath = path.join(dirPath, entry.name);
-        if (entry.isDirectory()) {
-          await clearFiles(fullPath);
-        } else {
-          await fs.unlink(fullPath);
-        }
-      }
-    }
-    await clearFiles(uploadsDir);
-    logger.info(`Cleared files from uploads directory: ${uploadsDir}`);
-  }
 
   await disconnectDatabase();
   logger.info('✅ Reset complete — database contains only the admin account');

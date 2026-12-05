@@ -1,45 +1,192 @@
 /**
  * FILE PURPOSE:
- * Express route definitions for asset management, uploads, and runtime resolution.
+ * Express route definitions for asset management, GridFS streaming uploads,
+ * runtime resolution, and authorized content delivery.
  *
  * MAIN RESPONSIBILITY:
  * Exposes endpoints for paginating library assets (admin), querying user uploads (/mine),
- * resolving referenced asset IDs to loadable URLs (/resolve), and handling multipart uploads.
+ * resolving referenced asset IDs to loadable GridFS content URLs (/resolve),
+ * streaming multipart uploads directly into GridFS, and streaming GridFS content (/content).
  *
  * CONNECTED SYSTEMS:
  * - apps/api/src/routes.ts (mounts assetsRoutes at /api/v1/assets)
  * - apps/api/src/modules/assets/assets.service.ts (business logic)
- * - apps/admin & apps/user (Uploads panel and runtime asset resolution)
+ * - apps/api/src/storage/gridfs.storage.ts (GridFS streaming)
  */
 
 import { Router } from 'express';
-import type { Request, Response } from 'express';
+import type { NextFunction, Request, Response } from 'express';
 import { z } from 'zod';
 import { requireAdmin, requireAuth } from '../../middlewares/auth.middleware';
-import { assetUpload, replacementUpload } from '../../middlewares/upload.middleware';
+import {
+  assetUpload,
+  generatedAssetUpload,
+  replacementUpload,
+  type StreamedGridFsFile,
+} from '../../middlewares/upload.middleware';
 import { validate } from '../../middlewares/validate.middleware';
 import { asyncHandler, buildMeta, created, ok, parsePagination } from '../../lib/http';
 import { ApiError } from '../../lib/errors';
-import { assetsService } from './assets.service';
+import { verifyAccessToken, verifyMediaToken } from '../../lib/tokens';
+import { getStorage } from '../../storage';
+import type { AssetDocument } from './asset.model';
+import { assetsService, isPrivateAssetDoc } from './assets.service';
 
 export const assetsRoutes = Router();
 
-
 /**
- * The global Asset Library (Uploads panel). ADMIN ONLY — end users never
- * browse the admin library; their projects resolve referenced assets through
- * the scoped /resolve endpoint instead. The service layer additionally
- * hard-scopes this listing to library assets (no user/system files).
+ * Verify access to an asset's binary stream.
+ * - Library assets and published-template thumbnails are accessible for canvas/gallery rendering.
+ * - Private user assets, draft/archived template thumbnails, and user-project thumbnails require
+ *   either a valid Authorization Bearer token (admin, owner, or project-authorized user) OR a
+ *   valid asset-scoped read token (?token=...).
  */
+export async function assertCanStreamAsset(req: Request, asset: AssetDocument): Promise<boolean> {
+  let isPrivate = isPrivateAssetDoc(asset);
+
+  if (!isPrivate && asset.scope === 'system' && asset.templateId) {
+    const { TemplateModel } = await import('../templates/template.model');
+    const tpl = await TemplateModel.findById(asset.templateId).select('status').lean().exec();
+    if (tpl && tpl.status !== 'published') {
+      isPrivate = true;
+    }
+  }
+
+  if (!isPrivate && asset.scope === 'system' && !asset.templateId && !asset.projectId) {
+    // Legacy system asset without back-pointer: check if attached to a user project thumbnail.
+    const { ProjectModel } = await import('../projects/project.model');
+    const projectMatch = await ProjectModel.exists({
+      $or: [
+        { thumbnailAssetId: asset.id },
+        { thumbnailUrl: { $regex: asset.id } },
+      ],
+    });
+    if (projectMatch) isPrivate = true;
+  }
+
+  if (!isPrivate) return false;
+
+  const queryToken = typeof req.query.token === 'string' ? req.query.token : undefined;
+  if (queryToken) {
+    const payload = verifyMediaToken(queryToken);
+    if (payload.assetId !== asset.id) {
+      throw ApiError.forbidden('Media token is not valid for this asset');
+    }
+    if (payload.role === 'admin' || String(asset.uploadedBy) === payload.sub) {
+      return true;
+    }
+    if (await assetsService.userHasProjectAccessToAsset(payload.sub, asset.id)) {
+      return true;
+    }
+    throw ApiError.forbidden('You do not have access to this private asset');
+  }
+
+  const header = req.headers.authorization;
+  if (!header?.startsWith('Bearer ')) {
+    throw ApiError.unauthorized('Authentication required to access private asset');
+  }
+  const auth = verifyAccessToken(header.slice(7));
+  if (auth.role === 'admin' || String(asset.uploadedBy) === auth.sub) {
+    return true;
+  }
+  if (await assetsService.userHasProjectAccessToAsset(auth.sub, asset.id)) {
+    return true;
+  }
+  throw ApiError.forbidden('You do not have access to this private asset');
+}
+
+export async function streamAssetContent(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+  asset: AssetDocument,
+  variantName?: string,
+): Promise<void> {
+  const isPrivate = await assertCanStreamAsset(req, asset);
+  const storage = getStorage();
+
+  let targetFileId = asset.gridFsFileId;
+  let targetKey = asset.key;
+  let fallbackMime = asset.mimeType;
+
+  if (variantName) {
+    const variant = asset.variants.find((v) => v.name === variantName);
+    if (!variant) {
+      throw ApiError.notFound(`Asset variant "${variantName}"`);
+    }
+    targetFileId = variant.gridFsFileId;
+    targetKey = variant.key;
+    fallbackMime = variant.mimeType ?? (variantName === 'thumbnail' ? 'image/webp' : asset.mimeType);
+  }
+
+  const fileInfo = targetFileId
+    ? await storage.findFileById(targetFileId)
+    : await storage.findFileByKey(targetKey);
+
+  if (!fileInfo) {
+    throw ApiError.notFound('Asset binary in GridFS');
+  }
+
+  const etag = fileInfo.sha256 ? `"${fileInfo.sha256}"` : undefined;
+  if (etag && req.headers['if-none-match'] === etag) {
+    res.setHeader('ETag', etag);
+    res.setHeader(
+      'Cache-Control',
+      isPrivate ? 'private, max-age=3600, must-revalidate' : 'public, max-age=31536000, immutable',
+    );
+    res.status(304).end();
+    return;
+  }
+
+  const contentType = fileInfo.contentType || fallbackMime;
+  res.setHeader('Content-Type', contentType);
+  res.setHeader('Content-Length', String(fileInfo.sizeBytes));
+  res.setHeader(
+    'Cache-Control',
+    isPrivate ? 'private, max-age=3600, must-revalidate' : 'public, max-age=31536000, immutable',
+  );
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  if (etag) res.setHeader('ETag', etag);
+  if (contentType === 'image/svg+xml') {
+    res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'");
+  }
+
+  const stream = storage.openDownloadStream(fileInfo.fileId);
+  stream.on('error', (err) => {
+    if (!res.headersSent) {
+      next(err);
+    } else {
+      res.destroy(err);
+    }
+  });
+  stream.pipe(res);
+}
+
+/** Stream binary content (original or ?variant=thumbnail) directly from MongoDB GridFS. */
+assetsRoutes.get(
+  '/:id/content',
+  asyncHandler(async (req: Request, res: Response, next: NextFunction) => {
+    const asset = await assetsService.findByIdOrThrow(req.params.id!);
+    const variant = typeof req.query.variant === 'string' && req.query.variant ? req.query.variant : undefined;
+    await streamAssetContent(req, res, next, asset, variant);
+  }),
+);
+
+/** The global Asset Library (Uploads panel). ADMIN ONLY. */
 assetsRoutes.get(
   '/',
   ...requireAdmin,
   asyncHandler(async (req: Request, res: Response) => {
     const params = parsePagination(req);
-    const { items, total } = await assetsService.paginate(params, {
-      kind: typeof req.query.kind === 'string' ? req.query.kind : undefined,
-      folder: typeof req.query.folder === 'string' ? req.query.folder : undefined,
-    });
+    const { items, total } = await assetsService.paginate(
+      params,
+      {
+        kind: typeof req.query.kind === 'string' ? req.query.kind : undefined,
+        folder: typeof req.query.folder === 'string' ? req.query.folder : undefined,
+      },
+      { userId: req.auth!.userId, role: req.auth!.role },
+    );
     ok(res, items, buildMeta(params.page, params.limit, total));
   }),
 );
@@ -55,10 +202,7 @@ assetsRoutes.get(
   }),
 );
 
-/**
- * Resolve assetIds referenced by a design document to original-asset URLs.
- * Admins resolve anything; users are scoped to their own project + uploads.
- */
+/** Resolve assetIds referenced by a design document to GridFS content URLs. */
 assetsRoutes.post(
   '/resolve',
   requireAuth,
@@ -71,7 +215,13 @@ assetsRoutes.post(
   ),
   asyncHandler(async (req: Request, res: Response) => {
     if (req.auth!.role === 'admin') {
-      ok(res, await assetsService.getMany(req.body.ids));
+      ok(
+        res,
+        await assetsService.getMany(req.body.ids, {
+          userId: req.auth!.userId,
+          role: req.auth!.role,
+        }),
+      );
       return;
     }
     ok(
@@ -84,49 +234,88 @@ assetsRoutes.post(
   }),
 );
 
-/** Admin library upload — users never bring assets into the shared library. */
+/** Admin library upload — streams originals into MongoDB GridFS. */
 assetsRoutes.post(
   '/',
   ...requireAdmin,
   assetUpload.array('files', 20),
   asyncHandler(async (req: Request, res: Response) => {
-    const files = req.files as Express.Multer.File[] | undefined;
+    const files = req.files as StreamedGridFsFile[] | undefined;
     if (!files?.length) throw ApiError.badRequest('No files uploaded');
-    const tags = typeof req.body.tags === 'string'
-      ? req.body.tags.split(',').map((t: string) => t.trim()).filter(Boolean)
-      : [];
+    const tags =
+      typeof req.body.tags === 'string'
+        ? req.body.tags
+            .split(',')
+            .map((t: string) => t.trim())
+            .filter(Boolean)
+        : [];
     const folder = typeof req.body.folder === 'string' && req.body.folder ? req.body.folder : undefined;
 
     const results = [];
     for (const file of files) {
-      results.push(await assetsService.upload(req.auth!.userId, file, { tags, folder }));
+      results.push(
+        await assetsService.uploadFromGridFs(req.auth!.userId, file, {
+          tags,
+          folder,
+          actorRole: req.auth!.role,
+          scope: 'library',
+        }),
+      );
     }
     created(res, results);
   }),
 );
 
 /**
- * End-user replacement image upload. The file becomes PRIVATE asset(s) owned
- * by the user, used only to fill editable placeholders in their projects.
+ * Generated editor asset upload (e.g., background-removed PNG, drawn/uploaded signature).
+ * Stores the image binary in GridFS so DesignDocument persists only the assetId.
+ */
+assetsRoutes.post(
+  '/generated',
+  requireAuth,
+  generatedAssetUpload.single('file'),
+  asyncHandler(async (req: Request, res: Response) => {
+    const file = req.file as StreamedGridFsFile | undefined;
+    if (!file) throw ApiError.badRequest('No file uploaded');
+
+    const purpose = typeof req.body.purpose === 'string' ? req.body.purpose : 'generated';
+    const folder = purpose === 'signature' ? 'signatures' : 'generated';
+    const isAdmin = req.auth!.role === 'admin';
+    const projectId =
+      typeof req.body.projectId === 'string' && req.body.projectId ? req.body.projectId : undefined;
+    const templateId =
+      typeof req.body.templateId === 'string' && req.body.templateId ? req.body.templateId : undefined;
+
+    const asset = await assetsService.uploadFromGridFs(req.auth!.userId, file, {
+      folder,
+      actorRole: req.auth!.role,
+      scope: isAdmin ? 'system' : 'user',
+      projectId,
+      templateId,
+    });
+    created(res, asset);
+  }),
+);
+
+/**
+ * End-user replacement image upload. Private asset stored in GridFS owned by the user.
  * Always responds with an array.
- * The original bytes are stored untouched; thumbnails are derived separately.
  */
 assetsRoutes.post(
   '/replacements',
   requireAuth,
   replacementUpload.single('file'),
   asyncHandler(async (req: Request, res: Response) => {
-    const file = req.file;
+    const file = req.file as StreamedGridFsFile | undefined;
     if (!file) throw ApiError.badRequest('No file uploaded');
 
     const options = {
       folder: 'user-replacements',
       actorRole: req.auth!.role,
-      // Private to this user — never part of the global library.
       scope: 'user' as const,
     };
 
-    created(res, [await assetsService.upload(req.auth!.userId, file, options)]);
+    created(res, [await assetsService.uploadFromGridFs(req.auth!.userId, file, options)]);
   }),
 );
 

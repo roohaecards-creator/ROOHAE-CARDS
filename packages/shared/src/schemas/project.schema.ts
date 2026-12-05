@@ -19,6 +19,8 @@ import { designDocumentSchema } from './design.schema';
 export const createProjectSchema = z.object({
   templateId: z.string().min(1, 'Template is required'),
   title: z.string().min(1).max(120).optional(),
+  /** Client-generated idempotency key preventing duplicate projects on retry/refresh. */
+  clientRequestId: z.string().min(8).max(120).optional(),
   /**
    * The user's customized document from a draft session (first manual Save).
    * Validated server-side against the template's placeholder/lock rules.

@@ -39,6 +39,7 @@ authRoutes.post('/register', authLimiter, validate(registerSchema), controller.r
 authRoutes.post('/login', authLimiter, validate(loginSchema), controller.login);
 
 authRoutes.post('/refresh', validate(refreshSchema), controller.refresh);
+authRoutes.post('/logout', controller.logout);
 authRoutes.get('/me', requireAuth, controller.me);
 authRoutes.patch('/profile', requireAuth, validate(updateProfileSchema), controller.updateProfile);
 authRoutes.post(

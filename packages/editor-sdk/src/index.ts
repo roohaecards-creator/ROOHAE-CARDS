@@ -27,6 +27,7 @@ export type {
   EditorOptions,
   EditorEvents,
   ExportOptions,
+  GeneratedAssetPurpose,
   ImagePlaceholder,
   LayerEntry,
   ObjectSnapshot,

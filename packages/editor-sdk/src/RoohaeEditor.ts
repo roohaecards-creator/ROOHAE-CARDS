@@ -101,6 +101,7 @@ export class RoohaeEditor {
   public readonly toolManager: ToolManager;
   private readonly mode: EditorOptions['mode'];
   private readonly resolveAsset: EditorOptions['resolveAsset'];
+  private readonly uploadGeneratedAsset?: EditorOptions['uploadGeneratedAsset'];
 
   private doc: DesignDocument;
   private activePageIndex = 0;
@@ -112,6 +113,7 @@ export class RoohaeEditor {
   constructor(canvasEl: HTMLCanvasElement, options: EditorOptions) {
     this.mode = options.mode;
     this.resolveAsset = options.resolveAsset;
+    this.uploadGeneratedAsset = options.uploadGeneratedAsset;
     this.doc = structuredClone(options.document);
 
     this.canvas = new Canvas(canvasEl, {
@@ -301,9 +303,23 @@ export class RoohaeEditor {
 
     ctx.putImageData(imageData, 0, 0);
 
-    // --- Step 3: Replace the image source on the Fabric object ---
-    const resultDataUrl = offscreen.toDataURL('image/png');
-    const newImg = await FabricImage.fromURL(resultDataUrl, { crossOrigin: 'anonymous' });
+    // --- Step 3: Upload PNG to backend GridFS storage and swap source via assetId ---
+    if (!this.uploadGeneratedAsset) {
+      throw new Error('Generated asset uploader is not configured');
+    }
+
+    const blob = await new Promise<Blob>((resolve, reject) => {
+      offscreen.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error('Failed to encode background-removed PNG'))),
+        'image/png',
+      );
+    });
+    const baseName =
+      typeof (img as any).name === 'string' && (img as any).name.trim()
+        ? (img as any).name.trim().replace(/[^\w-]+/g, '-').toLowerCase()
+        : 'image';
+    const uploaded = await this.uploadGeneratedAsset(blob, `${baseName}-nobg.png`, 'background-removal');
+    const newImg = await FabricImage.fromURL(uploaded.url, { crossOrigin: 'anonymous' });
 
     // Preserve position, size, rotation, origin, and custom properties of the original image
     const origProps = {
@@ -325,7 +341,7 @@ export class RoohaeEditor {
       opacity: img.opacity,
     };
 
-    // Copy all custom properties defined in CUSTOM_PROPS (excluding assetId so that the data-URL is saved and resolved directly)
+    // Copy all custom properties defined in CUSTOM_PROPS and assign the new GridFS assetId
     const customProps: Record<string, any> = {};
     for (const key of ['id', 'name', 'roohEditable', 'locked', 'hidden', 'placeholderName', 'allowedAssetIds', 'allowCustomUpload', 'accept', 'maxSizeMB', 'userReplaced', 'roohAssetType']) {
       if (key in img) {
@@ -336,8 +352,7 @@ export class RoohaeEditor {
     newImg.set({
       ...origProps,
       ...customProps,
-      assetId: undefined, // Clear assetId so it references the new background-removed data URL
-      src: resultDataUrl,  // Save the background-removed base64 image data directly
+      assetId: uploaded.id,
       transparentCorners: false,
       cornerColor: '#FFFFFF',
       cornerStrokeColor: '#94A3B8',
@@ -352,6 +367,19 @@ export class RoohaeEditor {
     this.canvas.add(newImg);
     this.canvas.setActiveObject(newImg);
     this.commit();
+  }
+
+  /**
+   * Upload a drawn or uploaded signature image into backend GridFS storage
+   * and place it onto the canvas referenced strictly by assetId.
+   */
+  async addUploadedSignature(fileOrBlob: Blob, fileName = 'signature.png'): Promise<void> {
+    if (this.mode === 'user') return;
+    if (!this.uploadGeneratedAsset) {
+      throw new Error('Generated asset uploader is not configured');
+    }
+    const uploaded = await this.uploadGeneratedAsset(fileOrBlob, fileName, 'signature');
+    await this.addImage(uploaded.id, uploaded.url, { assetType: 'signature' });
   }
 
   private addAndCenter(obj: FabricObject): void {
@@ -789,11 +817,18 @@ export class RoohaeEditor {
     return this.resolveAsset(assetId) ?? assetId;
   }
 
-  async addImage(assetId: string, url?: string): Promise<void> {
+  async addImage(
+    assetId: string,
+    url?: string,
+    options: { assetType?: string } = {},
+  ): Promise<void> {
     if (this.mode === 'user') return;
     const src = this.getAssetSourceUrl(assetId, url);
     if (!src) throw new Error(`Cannot resolve asset ${assetId}`);
     const image = await this.factory.createImage(src, assetId, Math.round(this.doc.width * 0.8));
+    if (options.assetType) {
+      image.set('roohAssetType', options.assetType);
+    }
     this.centerAndAdd(image);
   }
 

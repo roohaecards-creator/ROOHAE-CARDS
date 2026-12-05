@@ -51,7 +51,7 @@ templatesRoutes.get(
   asyncHandler(async (req: Request, res: Response) => {
     const publishedOnly = req.auth!.role !== 'admin';
     const template = await templatesService.getById(req.params.id!, publishedOnly);
-    ok(res, template.toJSON());
+    ok(res, templatesService.serialize(template));
   }),
 );
 

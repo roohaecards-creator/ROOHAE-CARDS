@@ -38,7 +38,7 @@ import {
   Skeleton,
   Tip,
 } from '@roohae/ui';
-import { useAuthStore } from '@/lib/api';
+import { api, useAuthStore } from '@/lib/api';
 
 const NAV = [
   { href: '/admin/dashboard', label: 'Dashboard', icon: LayoutDashboard },
@@ -154,8 +154,10 @@ export function AdminShell({ children }: { children: ReactNode }) {
                 <DropdownMenuItem
                   destructive
                   onSelect={() => {
-                    clear();
-                    router.replace('/');
+                    void api.logoutSession().finally(() => {
+                      clear();
+                      router.replace('/');
+                    });
                   }}
                 >
                   <LogOut className="h-4 w-4" /> Sign out

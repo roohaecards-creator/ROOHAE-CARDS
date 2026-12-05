@@ -157,12 +157,20 @@ export interface EditorEvents {
   'loading:change': boolean;
 }
 
+export type GeneratedAssetPurpose = 'background-removal' | 'signature' | 'generated';
+
 export interface EditorOptions {
   /** Admin editor: everything selectable. User editor: `editable:false` objects are inert. */
   mode: EditorMode;
   document: DesignDocument;
   /** Resolve an assetId to a loadable URL (always the ORIGINAL asset). */
   resolveAsset: (assetId: string) => string | undefined;
+  /** Upload generated canvas assets (bg-removed PNGs, signatures) to backend GridFS storage. */
+  uploadGeneratedAsset?: (
+    blob: Blob,
+    fileName: string,
+    purpose?: GeneratedAssetPurpose,
+  ) => Promise<{ id: string; url: string }>;
 }
 
 export interface ExportOptions {

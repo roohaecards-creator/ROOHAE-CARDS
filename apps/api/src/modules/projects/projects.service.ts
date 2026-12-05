@@ -22,10 +22,24 @@ import {
 } from '@roohae/shared';
 import { ApiError } from '../../lib/errors';
 import type { PageParams } from '../../lib/http';
+import { signMediaToken } from '../../lib/tokens';
+import { getStorage } from '../../storage';
 import { ProjectModel, type ProjectDocument } from './project.model';
 import { TemplateModel } from '../templates/template.model';
 import { assetsService } from '../assets/assets.service';
 import { activityService } from '../activity/activity.service';
+
+function serializeProjectJson(doc: ProjectDocument, viewerUserId: string): Record<string, unknown> {
+  const json = doc.toJSON() as Record<string, unknown>;
+  if (typeof json.thumbnailAssetId === 'string' && json.thumbnailAssetId) {
+    const token = signMediaToken(viewerUserId, 'user', json.thumbnailAssetId);
+    json.thumbnailUrl = getStorage().publicAssetUrl(json.thumbnailAssetId, {
+      variant: 'thumbnail',
+      token,
+    });
+  }
+  return json;
+}
 
 export class ProjectsService {
   /**
@@ -34,6 +48,14 @@ export class ProjectsService {
    * document, owned by the user.
    */
   async createFromTemplate(userId: string, input: CreateProjectInput) {
+    if (input.clientRequestId) {
+      const existing = await ProjectModel.findOne({
+        userId,
+        clientRequestId: input.clientRequestId,
+      }).exec();
+      if (existing) return serializeProjectJson(existing, userId);
+    }
+
     const template = await TemplateModel.findById(input.templateId).exec();
     if (!template || template.status !== 'published') throw ApiError.notFound('Template');
 
@@ -48,29 +70,57 @@ export class ProjectsService {
       document = input.document;
     }
 
+    let thumbnailAssetId = template.thumbnailAssetId;
     let thumbnailUrl = template.thumbnailUrl;
     if (input.thumbnail) {
-      const asset = await assetsService.uploadDataUrl(userId, input.thumbnail, `prj-new`);
+      const asset = await assetsService.uploadDataUrl(userId, input.thumbnail, 'prj-new', {
+        actorRole: 'user',
+      });
+      thumbnailAssetId = asset.id;
       thumbnailUrl = asset.variants.find((v) => v.name === 'thumbnail')?.url ?? asset.url;
     }
 
-    const project = await ProjectModel.create({
-      title: input.title?.trim() || template.title,
-      userId,
-      templateId: template._id,
-      width: template.width,
-      height: template.height,
-      unit: template.unit,
-      document,
-      thumbnailUrl,
-      lastEditedAt: new Date(),
-    });
+    let project: ProjectDocument;
+    try {
+      project = await ProjectModel.create({
+        title: input.title?.trim() || template.title,
+        userId,
+        templateId: template._id,
+        clientRequestId: input.clientRequestId,
+        width: template.width,
+        height: template.height,
+        unit: template.unit,
+        document,
+        thumbnailAssetId,
+        thumbnailUrl,
+        lastEditedAt: new Date(),
+      });
+    } catch (err) {
+      if (input.clientRequestId && (err as { code?: number })?.code === 11000) {
+        const existing = await ProjectModel.findOne({
+          userId,
+          clientRequestId: input.clientRequestId,
+        }).exec();
+        if (existing) return serializeProjectJson(existing, userId);
+      }
+      throw err;
+    }
+
+    if (input.thumbnail && thumbnailAssetId) {
+      await assetsService.findByIdOrThrow(thumbnailAssetId).then(async (assetDoc) => {
+        assetDoc.projectId = project._id as never;
+        await assetDoc.save();
+        if (assetDoc.gridFsFileId) {
+          await getStorage().updateMetadata(assetDoc.gridFsFileId, { projectId: project.id });
+        }
+      }).catch(() => undefined);
+    }
 
     await TemplateModel.updateOne({ _id: template._id }, { $inc: { usageCount: 1 } }).exec();
     await activityService.log(userId, 'user', 'project.create', 'project', project.id, {
       templateId: template.id,
     });
-    return project.toJSON();
+    return serializeProjectJson(project, userId);
   }
 
   /**
@@ -95,13 +145,17 @@ export class ProjectsService {
     }
     if (input.title !== undefined) project.title = input.title;
     if (input.thumbnail) {
-      const asset = await assetsService.uploadDataUrl(userId, input.thumbnail, `prj-${project.id}`);
+      const asset = await assetsService.uploadDataUrl(userId, input.thumbnail, `prj-${project.id}`, {
+        actorRole: 'user',
+        projectId: project.id,
+      });
+      project.thumbnailAssetId = asset.id;
       project.thumbnailUrl =
         asset.variants.find((v) => v.name === 'thumbnail')?.url ?? asset.url;
     }
 
     await project.save();
-    return project.toJSON();
+    return serializeProjectJson(project, userId);
   }
 
   /**
@@ -254,13 +308,17 @@ export class ProjectsService {
         .exec(),
       ProjectModel.countDocuments(filter).exec(),
     ]);
-    return { items: items.map((p) => p.toJSON()), total };
+    return { items: items.map((p) => serializeProjectJson(p, userId)), total };
   }
 
   async getOwned(userId: string, id: string): Promise<ProjectDocument> {
     const project = await ProjectModel.findById(id).exec();
     if (!project || String(project.userId) !== userId) throw ApiError.notFound('Project');
     return project;
+  }
+
+  serialize(doc: ProjectDocument, userId: string): Record<string, unknown> {
+    return serializeProjectJson(doc, userId);
   }
 
   async remove(userId: string, id: string): Promise<void> {

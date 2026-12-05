@@ -13,9 +13,22 @@
 
 // lib
 export { cn } from './lib/cn';
-export { createApiClient, apiErrorMessage, unwrap, type TokenStore } from './lib/api';
+export {
+  createApiClient,
+  apiErrorMessage,
+  unwrap,
+  type RoohaeApiClient,
+  type TokenStore,
+} from './lib/api';
 export { createAuthStore, type AuthState, type AuthStore } from './lib/auth-store';
 export { AppProviders } from './lib/providers';
+export {
+  saveEditorRecoveryDraft,
+  loadEditorRecoveryDraft,
+  clearEditorRecoveryDraft,
+  useSessionKeepAlive,
+  type EditorRecoveryDraft,
+} from './lib/editor-recovery';
 
 // primitives
 export * from './components/basics';
@@ -34,3 +47,7 @@ export {
 export { EditableFieldsPanel } from './editor/EditableFieldsPanel';
 export { EditorSkeleton } from './editor/EditorSkeleton';
 export { ColorField } from './editor/ColorField';
+export {
+  SessionRecoveryDialog,
+  type SessionRecoveryDialogProps,
+} from './editor/SessionRecoveryDialog';

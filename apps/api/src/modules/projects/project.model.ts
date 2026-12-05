@@ -23,10 +23,12 @@ export interface ProjectDoc {
   title: string;
   userId: Schema.Types.ObjectId;
   templateId: Schema.Types.ObjectId;
+  clientRequestId?: string;
   width: number;
   height: number;
   unit: MeasurementUnit;
   document: DesignDocument;
+  thumbnailAssetId?: string;
   thumbnailUrl?: string;
   lastEditedAt: Date;
   createdAt: Date;
@@ -40,10 +42,12 @@ const projectSchema = new Schema<ProjectDoc>(
     title: { type: String, required: true, trim: true, maxlength: 120 },
     userId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
     templateId: { type: Schema.Types.ObjectId, ref: 'Template', required: true, index: true },
+    clientRequestId: { type: String },
     width: { type: Number, required: true },
     height: { type: Number, required: true },
     unit: { type: String, enum: MEASUREMENT_UNITS, required: true },
     document: { type: Schema.Types.Mixed, required: true },
+    thumbnailAssetId: { type: String },
     thumbnailUrl: { type: String },
     lastEditedAt: { type: Date, default: Date.now },
   },
@@ -62,5 +66,6 @@ const projectSchema = new Schema<ProjectDoc>(
 );
 
 projectSchema.index({ userId: 1, lastEditedAt: -1 });
+projectSchema.index({ userId: 1, clientRequestId: 1 }, { unique: true, sparse: true });
 
 export const ProjectModel: Model<ProjectDoc> = model<ProjectDoc>('Project', projectSchema);

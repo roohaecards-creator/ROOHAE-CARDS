@@ -33,6 +33,7 @@ export interface TemplateDoc {
   unit: MeasurementUnit;
   orientation: Orientation;
   document: DesignDocument;
+  thumbnailAssetId?: string;
   thumbnailUrl?: string;
   assetIds: string[];
   fontFamilies: string[];
@@ -57,6 +58,7 @@ const templateSchema = new Schema<TemplateDoc>(
     unit: { type: String, enum: MEASUREMENT_UNITS, required: true },
     orientation: { type: String, enum: ORIENTATIONS, required: true },
     document: { type: Schema.Types.Mixed, required: true },
+    thumbnailAssetId: { type: String },
     thumbnailUrl: { type: String },
     assetIds: { type: [String], default: [] },
     fontFamilies: { type: [String], default: [] },

@@ -1,26 +1,26 @@
 /**
  * FILE PURPOSE:
- * Font domain service managing typography file storage, font face parsing, and metadata.
+ * Font domain service managing typography GridFS storage, font face parsing, and metadata.
  *
  * MAIN RESPONSIBILITY:
- * Handles font uploads, weight/style heuristics from filenames, SHA-256 deduplicated S3/local file storage,
- * font face merging, public URL generation, and admin activation controls.
+ * Handles streamed font uploads into MongoDB GridFS (roohaeImages), weight/style heuristics,
+ * SHA-256 tracking, font face merging, content streaming URL generation, and admin controls.
  *
  * CONNECTED SYSTEMS:
  * - apps/api/src/modules/fonts/font.model.ts (FontModel MongoDB documents)
- * - apps/api/src/storage (Local and Cloudflare R2 storage providers)
+ * - apps/api/src/storage/index.ts (MongoGridFSStorageProvider)
  * - packages/editor-sdk/src/fonts.ts (Editor font face loading)
  * - apps/api/src/modules/activity/activity.service.ts (Admin audit logs)
  */
 
-import crypto from 'node:crypto';
 import path from 'node:path';
+import mongoose from 'mongoose';
 import type { Font } from '@roohae/shared';
 import { getStorage } from '../../storage';
 import { ApiError } from '../../lib/errors';
+import type { StreamedGridFsFile } from '../../middlewares/upload.middleware';
 import { FontModel, type FontDocument, type FontFaceDoc } from './font.model';
 import { activityService } from '../activity/activity.service';
-
 
 const FORMAT_BY_EXT: Record<string, FontFaceDoc['format']> = {
   '.otf': 'opentype',
@@ -58,53 +58,96 @@ function inferFace(filename: string): { weight: number; style: 'normal' | 'itali
 
 function serializeFont(doc: FontDocument): Font {
   const storage = getStorage();
-  // toJSON() converts subdocuments to plain objects — never spread mongoose
-  // subdocs directly or their internal state leaks into the response.
   const json = doc.toJSON() as unknown as Font;
   return {
     ...json,
-    faces: (json.faces ?? []).map((f) => ({ ...f, url: storage.publicUrl(f.key) })),
+    faces: (json.faces ?? []).map((f, index) => ({
+      ...f,
+      url: storage.publicFontUrl(doc.id, index),
+    })),
   };
 }
 
 export class FontsService {
-  async upload(
+  async uploadFromGridFs(
     adminId: string,
     family: string,
-    files: { buffer: Buffer; originalname: string; size: number }[],
+    files: StreamedGridFsFile[],
   ): Promise<Font> {
     if (!files.length) throw ApiError.badRequest('No font files uploaded');
     const storage = getStorage();
 
+    const uploadedIds: string[] = [];
     const faces: FontFaceDoc[] = [];
-    for (const file of files) {
-      const ext = path.extname(file.originalname).toLowerCase();
-      const format = FORMAT_BY_EXT[ext];
-      if (!format) throw ApiError.badRequest(`Unsupported font extension: ${ext}`);
 
-      const hash = crypto.createHash('sha256').update(file.buffer).digest('hex').slice(0, 16);
-      const key = `fonts/${hash}${ext}`;
-      await storage.put({ key, body: file.buffer, contentType: MIME_BY_FORMAT[format] });
+    try {
+      for (const file of files) {
+        const ext = path.extname(file.originalname).toLowerCase();
+        const format = FORMAT_BY_EXT[ext];
+        if (!format) throw ApiError.badRequest(`Unsupported font extension: ${ext}`);
 
-      const { weight, style } = inferFace(file.originalname);
-      faces.push({ weight, style, key, format, sizeBytes: file.size });
-    }
+        const key = `fonts/${file.sha256.slice(0, 16)}${ext}`;
+        const mimeType = MIME_BY_FORMAT[format];
+        await storage.updateMetadata(file.gridFsFileId, { storageKey: key });
+        uploadedIds.push(file.gridFsFileId);
 
-    const existing = await FontModel.findOne({ family }).exec();
-    let doc: FontDocument;
-    if (existing) {
-      // Merge new faces into the family, replacing same weight+style.
-      const merged = existing.faces.filter(
-        (f) => !faces.some((n) => n.weight === f.weight && n.style === f.style),
+        const { weight, style } = inferFace(file.originalname);
+        faces.push({
+          weight,
+          style,
+          key,
+          gridFsFileId: file.gridFsFileId,
+          sha256: file.sha256,
+          mimeType,
+          format,
+          sizeBytes: file.sizeBytes,
+        });
+      }
+
+      const existing = await FontModel.findOne({ family }).exec();
+      let doc: FontDocument;
+      if (existing) {
+        // Delete superseded GridFS face files after merging.
+        const replaced = existing.faces.filter((f) =>
+          faces.some((n) => n.weight === f.weight && n.style === f.style),
+        );
+        const merged = existing.faces.filter(
+          (f) => !faces.some((n) => n.weight === f.weight && n.style === f.style),
+        );
+        existing.faces = [...merged, ...faces].sort((a, b) => a.weight - b.weight);
+        doc = await existing.save();
+
+        await Promise.allSettled(
+          replaced.map((f) =>
+            f.gridFsFileId && !uploadedIds.includes(f.gridFsFileId)
+              ? storage.deleteById(f.gridFsFileId)
+              : Promise.resolve(),
+          ),
+        );
+      } else {
+        doc = await FontModel.create({ family, faces, uploadedBy: adminId });
+      }
+
+      await Promise.allSettled(
+        uploadedIds.map((id) => storage.updateMetadata(id, { assetId: doc.id })),
       );
-      existing.faces = [...merged, ...faces].sort((a, b) => a.weight - b.weight);
-      doc = await existing.save();
-    } else {
-      doc = await FontModel.create({ family, faces, uploadedBy: adminId });
-    }
 
-    await activityService.log(adminId, 'admin', 'font.upload', 'font', doc.id, { family });
-    return serializeFont(doc);
+      await activityService.log(adminId, 'admin', 'font.upload', 'font', doc.id, {
+        family,
+        storage: 'gridfs',
+      });
+      return serializeFont(doc);
+    } catch (err) {
+      await Promise.allSettled(uploadedIds.map((id) => storage.deleteById(id)));
+      throw err;
+    }
+  }
+
+  async findByIdOrThrow(id: string): Promise<FontDocument> {
+    if (!mongoose.Types.ObjectId.isValid(id)) throw ApiError.notFound('Font');
+    const doc = await FontModel.findById(id).exec();
+    if (!doc) throw ApiError.notFound('Font');
+    return doc;
   }
 
   async list(activeOnly: boolean): Promise<Font[]> {
@@ -114,8 +157,7 @@ export class FontsService {
   }
 
   async setActive(adminId: string, id: string, isActive: boolean): Promise<Font> {
-    const doc = await FontModel.findById(id).exec();
-    if (!doc) throw ApiError.notFound('Font');
+    const doc = await this.findByIdOrThrow(id);
     doc.isActive = isActive;
     await doc.save();
     await activityService.log(adminId, 'admin', 'font.update', 'font', id, { isActive });
@@ -123,10 +165,13 @@ export class FontsService {
   }
 
   async remove(adminId: string, id: string): Promise<void> {
-    const doc = await FontModel.findById(id).exec();
-    if (!doc) throw ApiError.notFound('Font');
+    const doc = await this.findByIdOrThrow(id);
     const storage = getStorage();
-    await Promise.allSettled(doc.faces.map((f) => storage.delete(f.key)));
+    await Promise.allSettled(
+      doc.faces.map((f) =>
+        f.gridFsFileId ? storage.deleteById(f.gridFsFileId) : storage.deleteByKey(f.key),
+      ),
+    );
     await doc.deleteOne();
     await activityService.log(adminId, 'admin', 'font.delete', 'font', id);
   }

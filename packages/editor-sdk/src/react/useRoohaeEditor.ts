@@ -19,6 +19,7 @@ import type { DesignDocument } from '@roohae/shared';
 import { RoohaeEditor } from '../RoohaeEditor';
 import type {
   EditorMode,
+  GeneratedAssetPurpose,
   LayerEntry,
   PageEntry,
   SelectionState,
@@ -29,6 +30,11 @@ export interface UseRoohaeEditorArgs {
   mode: EditorMode;
   document: DesignDocument | undefined;
   resolveAsset: (assetId: string) => string | undefined;
+  uploadGeneratedAsset?: (
+    blob: Blob,
+    fileName: string,
+    purpose?: GeneratedAssetPurpose,
+  ) => Promise<{ id: string; url: string }>;
   /** Debounced document-change callback (autosave hook point). */
   onDocumentChange?: () => void;
 }
@@ -58,7 +64,8 @@ type ElWithCleanup = HTMLCanvasElement & { __roohaeCleanup?: Promise<void> };
  * SDK events into React state so components stay declarative.
  */
 export function useRoohaeEditor(args: UseRoohaeEditorArgs): UseRoohaeEditorResult {
-  const { mode, document: designDocument, resolveAsset, onDocumentChange } = args;
+  const { mode, document: designDocument, resolveAsset, uploadGeneratedAsset, onDocumentChange } =
+    args;
 
   const [canvasEl, setCanvasEl] = useState<HTMLCanvasElement | null>(null);
   const [editor, setEditor] = useState<RoohaeEditor | null>(null);
@@ -73,6 +80,8 @@ export function useRoohaeEditor(args: UseRoohaeEditorArgs): UseRoohaeEditorResul
   changeCbRef.current = onDocumentChange;
   const resolveRef = useRef(resolveAsset);
   resolveRef.current = resolveAsset;
+  const uploadGeneratedRef = useRef(uploadGeneratedAsset);
+  uploadGeneratedRef.current = uploadGeneratedAsset;
   // Latest document without retriggering the effect — refetches must not
   // recreate the editor mid-editing; only the first arrival matters.
   const documentRef = useRef(designDocument);
@@ -103,6 +112,9 @@ export function useRoohaeEditor(args: UseRoohaeEditorArgs): UseRoohaeEditorResul
         mode,
         document: doc,
         resolveAsset: (id) => resolveRef.current(id),
+        uploadGeneratedAsset: uploadGeneratedRef.current
+          ? (blob, name, purpose) => uploadGeneratedRef.current!(blob, name, purpose)
+          : undefined,
       });
 
       // SELECTION:
