@@ -18,9 +18,11 @@ import {
   type CreateProjectInput,
   type DesignDocument,
   type DesignObject,
+  type SyncProjectThumbnailInput,
   type UpdateProjectInput,
 } from '@roohae/shared';
 import { ApiError } from '../../lib/errors';
+import { logger } from '../../lib/logger';
 import type { PageParams } from '../../lib/http';
 import { signMediaToken } from '../../lib/tokens';
 import { getStorage } from '../../storage';
@@ -31,6 +33,7 @@ import { activityService } from '../activity/activity.service';
 
 function serializeProjectJson(doc: ProjectDocument, viewerUserId: string): Record<string, unknown> {
   const json = doc.toJSON() as Record<string, unknown>;
+  json.revision = typeof json.revision === 'number' ? json.revision : 0;
   if (typeof json.thumbnailAssetId === 'string' && json.thumbnailAssetId) {
     const token = signMediaToken(viewerUserId, 'user', json.thumbnailAssetId);
     json.thumbnailUrl = getStorage().publicAssetUrl(json.thumbnailAssetId, {
@@ -129,8 +132,21 @@ export class ProjectsService {
    * a tampered client cannot modify locked content.
    */
   async update(userId: string, id: string, input: UpdateProjectInput) {
-    const project = await this.getOwned(userId, id);
+    if (input.thumbnail !== undefined && input.document === undefined) {
+      throw ApiError.badRequest('Thumbnail updates must include the matching design document');
+    }
 
+    const project = await this.getOwned(userId, id);
+    const currentRevision = project.revision ?? 0;
+
+    if (input.expectedRevision !== undefined && currentRevision !== input.expectedRevision) {
+      throw ApiError.conflict(
+        'This project was updated in another session. Reload the latest version before saving.',
+        { serverRevision: currentRevision, updatedAt: project.updatedAt },
+      );
+    }
+
+    const setFields: Record<string, unknown> = {};
     if (input.document !== undefined) {
       const template = await TemplateModel.findById(project.templateId).exec();
       if (template) {
@@ -139,23 +155,134 @@ export class ProjectsService {
         await this.assertPlaceholderRulesRespected(userId, template.document, input.document);
         await this.assertForeignAssetsOwned(userId, template.document, input.document);
       }
-      project.document = input.document;
-      project.markModified('document');
-      project.lastEditedAt = new Date();
+      setFields.document = input.document;
+      setFields.lastEditedAt = new Date();
     }
-    if (input.title !== undefined) project.title = input.title;
-    if (input.thumbnail) {
-      const asset = await assetsService.uploadDataUrl(userId, input.thumbnail, `prj-${project.id}`, {
-        actorRole: 'user',
-        projectId: project.id,
-      });
-      project.thumbnailAssetId = asset.id;
-      project.thumbnailUrl =
-        asset.variants.find((v) => v.name === 'thumbnail')?.url ?? asset.url;
+    if (input.title !== undefined) setFields.title = input.title;
+
+    const filter: Record<string, unknown> = { _id: id, userId };
+    if (input.expectedRevision !== undefined) {
+      filter.$or =
+        input.expectedRevision === 0
+          ? [{ revision: 0 }, { revision: { $exists: false } }]
+          : [{ revision: input.expectedRevision }];
     }
 
-    await project.save();
-    return serializeProjectJson(project, userId);
+    let updated = await ProjectModel.findOneAndUpdate(
+      filter,
+      {
+        ...(Object.keys(setFields).length > 0 ? { $set: setFields } : {}),
+        $inc: { revision: 1 },
+      },
+      { new: true },
+    ).exec();
+
+    if (!updated) {
+      const latest = await ProjectModel.findOne({ _id: id, userId }).exec();
+      if (!latest) throw ApiError.notFound('Project');
+      throw ApiError.conflict(
+        'This project was updated in another session. Reload the latest version before saving.',
+        { serverRevision: latest.revision ?? 0, updatedAt: latest.updatedAt },
+      );
+    }
+
+    // Generate and link thumbnail ONLY after the document revision is committed.
+    // A thumbnail upload failure must NOT undo or fail the persisted document response.
+    let thumbnailSynced = true;
+    if (input.thumbnail) {
+      const savedRevision = updated.revision ?? 0;
+      try {
+        const asset = await assetsService.uploadDataUrl(
+          userId,
+          input.thumbnail,
+          `prj-${updated.id}-r${savedRevision}`,
+          {
+            actorRole: 'user',
+            projectId: updated.id,
+          },
+        );
+        const thumbnailUrl =
+          asset.variants.find((v) => v.name === 'thumbnail')?.url ?? asset.url;
+        const withThumb = await ProjectModel.findOneAndUpdate(
+          { _id: id, userId, revision: savedRevision },
+          { $set: { thumbnailAssetId: asset.id, thumbnailUrl, thumbnailRevision: savedRevision } },
+          { new: true },
+        ).exec();
+        if (withThumb) {
+          updated = withThumb;
+        }
+      } catch (err) {
+        thumbnailSynced = false;
+        logger.warn({ err, projectId: id, savedRevision }, 'Project thumbnail generation skipped after durable save');
+      }
+    }
+
+    const serialized = serializeProjectJson(updated, userId);
+    return {
+      ...serialized,
+      documentType: 'project' as const,
+      savedAt:
+        updated.updatedAt instanceof Date
+          ? updated.updatedAt.toISOString()
+          : new Date().toISOString(),
+      thumbnailSynced,
+    };
+  }
+
+  /** Attach a rendered thumbnail to an exact confirmed project revision. */
+  async syncThumbnail(userId: string, id: string, input: SyncProjectThumbnailInput) {
+    const project = await this.getOwned(userId, id);
+    const currentRevision = project.revision ?? 0;
+    if (currentRevision !== input.revision) {
+      throw ApiError.conflict(
+        'Cannot attach thumbnail to an outdated project revision.',
+        { serverRevision: currentRevision, updatedAt: project.updatedAt },
+      );
+    }
+
+    const asset = await assetsService.uploadDataUrl(
+      userId,
+      input.thumbnail,
+      `prj-${project.id}-r${input.revision}`,
+      {
+        actorRole: 'user',
+        projectId: project.id,
+      },
+    );
+    const thumbnailUrl =
+      asset.variants.find((v) => v.name === 'thumbnail')?.url ?? asset.url;
+
+    const updated = await ProjectModel.findOneAndUpdate(
+      {
+        _id: id,
+        userId,
+        revision: input.revision,
+        $or: [
+          { thumbnailRevision: { $exists: false } },
+          { thumbnailRevision: { $lte: input.revision } },
+        ],
+      },
+      { $set: { thumbnailAssetId: asset.id, thumbnailUrl, thumbnailRevision: input.revision } },
+      { new: true },
+    ).exec();
+
+    if (!updated) {
+      const latest = await this.getOwned(userId, id);
+      throw ApiError.conflict(
+        'Project revision changed while syncing thumbnail.',
+        { serverRevision: latest.revision ?? 0, updatedAt: latest.updatedAt },
+      );
+    }
+
+    return {
+      ...serializeProjectJson(updated, userId),
+      documentType: 'project' as const,
+      savedAt:
+        updated.updatedAt instanceof Date
+          ? updated.updatedAt.toISOString()
+          : new Date().toISOString(),
+      thumbnailSynced: true,
+    };
   }
 
   /**

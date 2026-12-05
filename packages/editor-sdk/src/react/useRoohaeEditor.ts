@@ -30,13 +30,14 @@ export interface UseRoohaeEditorArgs {
   mode: EditorMode;
   document: DesignDocument | undefined;
   resolveAsset: (assetId: string) => string | undefined;
+  fetchImageBlob?: (url: string) => Promise<Blob>;
   uploadGeneratedAsset?: (
     blob: Blob,
     fileName: string,
     purpose?: GeneratedAssetPurpose,
   ) => Promise<{ id: string; url: string }>;
-  /** Debounced document-change callback (autosave hook point). */
-  onDocumentChange?: () => void;
+  /** Debounced document-change callback (autosave hook point, receives mutationSeq). */
+  onDocumentChange?: (seq: number) => void;
 }
 
 export interface UseRoohaeEditorResult {
@@ -64,8 +65,14 @@ type ElWithCleanup = HTMLCanvasElement & { __roohaeCleanup?: Promise<void> };
  * SDK events into React state so components stay declarative.
  */
 export function useRoohaeEditor(args: UseRoohaeEditorArgs): UseRoohaeEditorResult {
-  const { mode, document: designDocument, resolveAsset, uploadGeneratedAsset, onDocumentChange } =
-    args;
+  const {
+    mode,
+    document: designDocument,
+    resolveAsset,
+    fetchImageBlob,
+    uploadGeneratedAsset,
+    onDocumentChange,
+  } = args;
 
   const [canvasEl, setCanvasEl] = useState<HTMLCanvasElement | null>(null);
   const [editor, setEditor] = useState<RoohaeEditor | null>(null);
@@ -80,6 +87,8 @@ export function useRoohaeEditor(args: UseRoohaeEditorArgs): UseRoohaeEditorResul
   changeCbRef.current = onDocumentChange;
   const resolveRef = useRef(resolveAsset);
   resolveRef.current = resolveAsset;
+  const fetchImageBlobRef = useRef(fetchImageBlob);
+  fetchImageBlobRef.current = fetchImageBlob;
   const uploadGeneratedRef = useRef(uploadGeneratedAsset);
   uploadGeneratedRef.current = uploadGeneratedAsset;
   // Latest document without retriggering the effect — refetches must not
@@ -112,6 +121,9 @@ export function useRoohaeEditor(args: UseRoohaeEditorArgs): UseRoohaeEditorResul
         mode,
         document: doc,
         resolveAsset: (id) => resolveRef.current(id),
+        fetchImageBlob: fetchImageBlobRef.current
+          ? (url) => fetchImageBlobRef.current!(url)
+          : undefined,
         uploadGeneratedAsset: uploadGeneratedRef.current
           ? (blob, name, purpose) => uploadGeneratedRef.current!(blob, name, purpose)
           : undefined,
@@ -128,7 +140,7 @@ export function useRoohaeEditor(args: UseRoohaeEditorArgs): UseRoohaeEditorResul
       instance.on('history:change', setHistory);
       // AUTOSAVE TRIGGER:
       // Dispatches debounced document modification notification to consumer pages.
-      instance.on('document:change', () => changeCbRef.current?.());
+      instance.on('document:change', (seq) => changeCbRef.current?.(seq));
 
       await instance.init();
       if (cancelled) return;

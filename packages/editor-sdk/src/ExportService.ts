@@ -21,6 +21,7 @@
 import { StaticCanvas, FabricImage, filters } from 'fabric';
 import { PDFDocument } from 'pdf-lib';
 import type { DesignDocument, DesignPage } from '@roohae/shared';
+import { loadDecodedImage, preloadFabricJSONImages, type ImageBlobFetcher } from './imageCache';
 import { pageToFabricJSON } from './serialization';
 import type { ExportOptions } from './types';
 
@@ -29,7 +30,10 @@ const AUTO_MIN_WIDTH = 1200;
 const MAX_AUTO_SCALE = 6;
 
 export class ExportService {
-  constructor(private readonly resolveAsset: (assetId: string) => string | undefined) {}
+  constructor(
+    private readonly resolveAsset: (assetId: string) => string | undefined,
+    private readonly fetchImageBlob?: ImageBlobFetcher,
+  ) {}
 
   /**
    * Scale applied when the caller does not choose one: documents narrower
@@ -55,14 +59,21 @@ export class ExportService {
       enableRetinaScaling: false,
     });
     try {
-      await canvas.loadFromJSON(pageToFabricJSON(page, this.resolveAsset));
-      
+      const preparedJson = await preloadFabricJSONImages(
+        pageToFabricJSON(page, this.resolveAsset),
+        this.fetchImageBlob,
+      );
+      await canvas.loadFromJSON(preparedJson);
+
       // Explicitly apply background (same logic as RoohaeEditor)
       canvas.backgroundColor = page.background;
       if (page.backgroundAssetId) {
         const url = this.resolveAsset(page.backgroundAssetId);
         if (url) {
-          const img = await FabricImage.fromURL(url, { crossOrigin: 'anonymous' });
+          const el = await loadDecodedImage(url, 'anonymous', this.fetchImageBlob);
+          const img = new FabricImage(el, {
+            ...(el.crossOrigin ? { crossOrigin: el.crossOrigin as 'anonymous' } : {}),
+          });
           const settings = page.backgroundImageSettings ?? { fit: 'fill', opacity: 100, blur: 0 };
           
           img.set({ opacity: settings.opacity / 100 });

@@ -51,7 +51,8 @@ export function useTemplate(id: string | undefined) {
   return useQuery({
     queryKey: ['templates', 'detail', id],
     enabled: Boolean(id),
-    staleTime: 60_000,
+    staleTime: 0,
+    refetchOnMount: 'always',
     queryFn: async () => (await api.get<Envelope<Template>>(`/templates/${id}`)).data.data,
   });
 }
@@ -60,6 +61,8 @@ export function useTemplate(id: string | undefined) {
 export function useTemplates(filters: { categoryId?: string; search?: string }) {
   return useQuery({
     queryKey: ['templates', filters],
+    staleTime: 0,
+    refetchOnMount: 'always',
     queryFn: async () => {
       const res = await api.get<Envelope<Template[]>>('/templates', {
         params: {
@@ -76,6 +79,8 @@ export function useTemplates(filters: { categoryId?: string; search?: string }) 
 export function useProjects(search = '') {
   return useQuery({
     queryKey: ['projects', search],
+    staleTime: 0,
+    refetchOnMount: 'always',
     queryFn: async () =>
       (
         await api.get<Envelope<Project[]>>('/projects', {
@@ -89,13 +94,15 @@ export function useProject(id: string | undefined) {
   return useQuery({
     queryKey: ['projects', 'detail', id],
     enabled: Boolean(id),
+    staleTime: 0,
+    refetchOnMount: 'always',
     queryFn: async () => (await api.get<Envelope<Project>>(`/projects/${id}`)).data.data,
   });
 }
 
 /**
- * Explicit first Save of a draft session: creates the project (optionally
- * with the customized document) — only then does it appear in My Designs.
+ * First Save of a draft session (manual Save or first autosaved edit): creates the
+ * project idempotently with clientRequestId so subsequent edits update in place.
  */
 export function useCreateProject() {
   const qc = useQueryClient();
@@ -107,20 +114,62 @@ export function useCreateProject() {
       document?: DesignDocument;
       thumbnail?: string;
     }) => (await api.post<Envelope<Project>>('/projects', input)).data.data,
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ['projects'] }),
-    onError,
+    onSuccess: (created) => {
+      qc.setQueryData(['projects', 'detail', created.id], created);
+      void qc.invalidateQueries({ queryKey: ['projects'], exact: false, refetchType: 'all' });
+    },
   });
 }
 
-export function useSaveProject(id: string | undefined) {
+export function useSaveProject(defaultId: string | undefined) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async (input: {
+    mutationFn: async ({
+      projectId,
+      ...input
+    }: {
+      projectId?: string;
       title?: string;
       document?: DesignDocument;
       thumbnail?: string;
-    }) => (await api.patch<Envelope<Project>>(`/projects/${id}`, input)).data.data,
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ['projects'], exact: false }),
+      expectedRevision?: number;
+    }) => {
+      const targetId = projectId ?? defaultId;
+      if (!targetId) throw new Error('Project id is missing');
+      return (await api.patch<Envelope<Project>>(`/projects/${targetId}`, input)).data.data;
+    },
+    onSuccess: (updated) => {
+      qc.setQueryData(['projects', 'detail', updated.id], updated);
+      void qc.invalidateQueries({ queryKey: ['projects'], exact: false, refetchType: 'all' });
+    },
+  });
+}
+
+export function useSyncProjectThumbnail(defaultId: string | undefined) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async ({
+      projectId,
+      revision,
+      thumbnail,
+    }: {
+      projectId?: string;
+      revision: number;
+      thumbnail: string;
+    }) => {
+      const targetId = projectId ?? defaultId;
+      if (!targetId) throw new Error('Project id is missing');
+      return (
+        await api.patch<Envelope<Project>>(`/projects/${targetId}/thumbnail`, {
+          revision,
+          thumbnail,
+        })
+      ).data.data;
+    },
+    onSuccess: (updated) => {
+      qc.setQueryData(['projects', 'detail', updated.id], updated);
+      void qc.invalidateQueries({ queryKey: ['projects'], exact: false, refetchType: 'all' });
+    },
   });
 }
 

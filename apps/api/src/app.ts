@@ -40,8 +40,9 @@ export function createApp(): Express {
   app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
   app.use(
     cors({
-      origin: env.CORS_ORIGINS,
+      origin: env.CORS_ORIGINS.filter((o) => o !== '*'),
       credentials: true,
+      exposedHeaders: ['ETag', 'Content-Length', 'Content-Type'],
     }),
   );
   app.use(compression());

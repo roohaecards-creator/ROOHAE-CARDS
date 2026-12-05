@@ -30,6 +30,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
   EmptyState,
+  GridFsThumbnail,
   Input,
   Label,
   Select,
@@ -42,6 +43,7 @@ import {
   TabsList,
   TabsTrigger,
 } from '@roohae/ui';
+import { api, API_BASE_URL } from '@/lib/api';
 import { PageHeader } from '@/components/AdminShell';
 import {
   useCategories,
@@ -176,22 +178,19 @@ const TemplateCard = memo(function TemplateCard({
           Open template in admin canvas editor */}
       <button onClick={onOpen} className="block w-full">
         <div className="relative aspect-[4/3] w-full overflow-hidden bg-[#F5EFE4] border-b border-[#EADFC8]">
-          {template.thumbnailUrl ? (
-            <>
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src={template.thumbnailUrl}
-                alt={template.title}
-                loading="lazy"
-                decoding="async"
-                className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-              />
-            </>
-          ) : (
-            <div className="flex h-full items-center justify-center text-[#EADFC8]">
-              <LayoutTemplate className="h-10 w-10 text-[#C5A572]/40" />
-            </div>
-          )}
+          <GridFsThumbnail
+            apiClient={api}
+            apiBaseUrl={API_BASE_URL}
+            thumbnailAssetId={template.thumbnailAssetId}
+            thumbnailUrl={template.thumbnailUrl}
+            alt={template.title}
+            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+            fallback={
+              <div className="flex h-full items-center justify-center text-[#EADFC8]">
+                <LayoutTemplate className="h-10 w-10 text-[#C5A572]/40" />
+              </div>
+            }
+          />
         </div>
       </button>
       <div className="flex items-start justify-between gap-3 p-6 pt-5">

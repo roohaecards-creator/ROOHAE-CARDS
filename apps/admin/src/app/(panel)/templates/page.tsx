@@ -27,6 +27,7 @@ import {
   Dialog,
   DialogContent,
   EmptyState,
+  GridFsThumbnail,
   Input,
   Label,
   Select,
@@ -39,6 +40,7 @@ import {
   TabsList,
   TabsTrigger,
 } from '@roohae/ui';
+import { api, API_BASE_URL } from '@/lib/api';
 import { PageHeader } from '@/components/AdminShell';
 import { TemplateTableActions } from '@/components/TemplateTableActions';
 import {
@@ -156,19 +158,19 @@ export default function TemplatesPage() {
                     <td className="px-6 py-3.5">
                       <div className="flex items-center gap-3">
                         <div className="h-10 w-12 overflow-hidden rounded bg-slate-100 dark:bg-slate-800 shrink-0">
-                          {template.thumbnailUrl ? (
-                            // eslint-disable-next-line @next/next/no-img-element
-                            <img
-                              src={template.thumbnailUrl}
-                              alt={template.title}
-                              className="h-full w-full object-cover"
-                              loading="lazy"
-                            />
-                          ) : (
-                            <div className="flex h-full items-center justify-center text-slate-300">
-                              <LayoutTemplate className="h-4 w-4" />
-                            </div>
-                          )}
+                          <GridFsThumbnail
+                            apiClient={api}
+                            apiBaseUrl={API_BASE_URL}
+                            thumbnailAssetId={template.thumbnailAssetId}
+                            thumbnailUrl={template.thumbnailUrl}
+                            alt={template.title}
+                            className="h-full w-full object-cover"
+                            fallback={
+                              <div className="flex h-full items-center justify-center text-slate-300">
+                                <LayoutTemplate className="h-4 w-4" />
+                              </div>
+                            }
+                          />
                         </div>
                         <div>
                           <p className="font-medium text-slate-900 dark:text-slate-100">

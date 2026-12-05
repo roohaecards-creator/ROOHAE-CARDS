@@ -134,6 +134,7 @@ export async function streamAssetContent(
       'Cache-Control',
       isPrivate ? 'private, max-age=3600, must-revalidate' : 'public, max-age=31536000, immutable',
     );
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.status(304).end();
     return;
   }

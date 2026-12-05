@@ -25,6 +25,7 @@ import {
   type FabricObject,
 } from 'fabric';
 import { defaultName, newObjectId } from './serialization';
+import { loadDecodedImage, type ImageBlobFetcher } from './imageCache';
 import type { ShapeKind, TextPreset } from './types';
 
 
@@ -136,9 +137,17 @@ export class ObjectFactory {
   }
 
   // OBJECT CREATION: IMAGE
-  // Loads an image from URL, preserves assetId linkage, scales to max allowed canvas size, and brands selection styling.
-  async createImage(url: string, assetId: string, maxSize: number): Promise<FabricObject> {
-    const image = await FabricImage.fromURL(url, { crossOrigin: 'anonymous' });
+  // Loads and pre-decodes an image from URL, preserves assetId linkage, and brands selection styling.
+  async createImage(
+    url: string,
+    assetId: string,
+    maxSize: number,
+    fetchImageBlob?: ImageBlobFetcher,
+  ): Promise<FabricObject> {
+    const el = await loadDecodedImage(url, 'anonymous', fetchImageBlob);
+    const image = new FabricImage(el, {
+      ...(el.crossOrigin ? { crossOrigin: el.crossOrigin as 'anonymous' } : {}),
+    });
     const scale = Math.min(1, maxSize / Math.max(image.width ?? 1, image.height ?? 1));
     image.set({ scaleX: scale, scaleY: scale, assetId });
     return brand(image, defaultName('image'));

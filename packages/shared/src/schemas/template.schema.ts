@@ -30,13 +30,19 @@ export const createTemplateSchema = z.object({
 
 // VALIDATION SCHEMA: UPDATE TEMPLATE
 // Validates template document changes, metadata edits, and thumbnail updates on PATCH /api/templates/:id.
-export const updateTemplateSchema = z.object({
-  title: z.string().min(2).max(120).optional(),
-  categoryId: z.string().min(1).optional(),
-  tags: z.array(z.string().max(40)).max(20).optional(),
-  document: designDocumentSchema.optional(),
-  thumbnail: z.string().optional(), // data URL, converted to an asset server-side
-});
+export const updateTemplateSchema = z
+  .object({
+    title: z.string().min(2).max(120).optional(),
+    categoryId: z.string().min(1).optional(),
+    tags: z.array(z.string().max(40)).max(20).optional(),
+    document: designDocumentSchema.optional(),
+    thumbnail: z.string().optional(), // data URL, converted to an asset server-side
+    /** Expected server revision for optimistic concurrency checks. */
+    expectedRevision: z.number().int().min(0).optional(),
+  })
+  .refine((val) => !(val.thumbnail !== undefined && val.document === undefined), {
+    message: 'Thumbnail updates must include the corresponding design document.',
+  });
 
 // VALIDATION SCHEMA: UPDATE TEMPLATE STATUS
 // Validates publishing status changes on PATCH /api/templates/:id/status.
@@ -44,6 +50,12 @@ export const updateTemplateStatusSchema = z.object({
   status: z.enum(TEMPLATE_STATUSES),
 });
 
+export const syncTemplateThumbnailSchema = z.object({
+  revision: z.number().int().min(0),
+  thumbnail: z.string().min(1),
+});
+
 export type CreateTemplateInput = z.infer<typeof createTemplateSchema>;
 export type UpdateTemplateInput = z.infer<typeof updateTemplateSchema>;
+export type SyncTemplateThumbnailInput = z.infer<typeof syncTemplateThumbnailSchema>;
 

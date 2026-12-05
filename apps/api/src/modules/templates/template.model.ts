@@ -35,12 +35,14 @@ export interface TemplateDoc {
   document: DesignDocument;
   thumbnailAssetId?: string;
   thumbnailUrl?: string;
+  thumbnailRevision?: number;
   assetIds: string[];
   fontFamilies: string[];
   tags: string[];
   createdBy: Schema.Types.ObjectId;
   publishedAt?: Date;
   usageCount: number;
+  revision: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -60,12 +62,14 @@ const templateSchema = new Schema<TemplateDoc>(
     document: { type: Schema.Types.Mixed, required: true },
     thumbnailAssetId: { type: String },
     thumbnailUrl: { type: String },
+    thumbnailRevision: { type: Number },
     assetIds: { type: [String], default: [] },
     fontFamilies: { type: [String], default: [] },
     tags: { type: [String], default: [], index: true },
     createdBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
     publishedAt: { type: Date },
     usageCount: { type: Number, default: 0 },
+    revision: { type: Number, default: 0 },
   },
   {
     timestamps: true,

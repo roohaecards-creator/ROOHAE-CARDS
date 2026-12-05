@@ -60,6 +60,7 @@ export class ChalkEngine extends BaseDrawTool {
       hasControls: false,
       hasBorders: false,
     });
+    (this.previewImage as any)._roohTransient = true;
     this.canvas.add(this.previewImage);
 
     this.drawChalk(pointer);
@@ -150,6 +151,7 @@ export class ChalkEngine extends BaseDrawTool {
         roohDrawStyle: 'draw-chalk',
       } as any);
       this.canvas.add(img);
+      this.canvas.requestRenderAll();
       this.editor.commit();
     });
   }

@@ -15,7 +15,11 @@
 
 import { Router } from 'express';
 import type { Request, Response } from 'express';
-import { createProjectSchema, updateProjectSchema } from '@roohae/shared';
+import {
+  createProjectSchema,
+  syncProjectThumbnailSchema,
+  updateProjectSchema,
+} from '@roohae/shared';
 import { requireAuth } from '../../middlewares/auth.middleware';
 import { validate } from '../../middlewares/validate.middleware';
 import { asyncHandler, buildMeta, created, ok, parsePagination } from '../../lib/http';
@@ -55,6 +59,14 @@ projectsRoutes.patch(
   validate(updateProjectSchema),
   asyncHandler(async (req: Request, res: Response) => {
     ok(res, await projectsService.update(req.auth!.userId, req.params.id!, req.body));
+  }),
+);
+
+projectsRoutes.patch(
+  '/:id/thumbnail',
+  validate(syncProjectThumbnailSchema),
+  asyncHandler(async (req: Request, res: Response) => {
+    ok(res, await projectsService.syncThumbnail(req.auth!.userId, req.params.id!, req.body));
   }),
 );
 

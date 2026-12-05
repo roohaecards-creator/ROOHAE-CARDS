@@ -85,6 +85,7 @@ export function createApiClient(baseURL: string, store: TokenStore): RoohaeApiCl
   const client = axios.create({
     baseURL: `${normalizedBase}/api/v1`,
     withCredentials: true,
+    timeout: 20_000,
   }) as RoohaeApiClient;
 
   let refreshing: Promise<AuthTokens | null> | null = null;
@@ -254,4 +255,140 @@ export function apiErrorMessage(error: unknown): string {
 /** Unwrap the standard `{ success, data, meta }` envelope. */
 export function unwrap<T>(payload: { data: { success: true; data: T } }): T {
   return payload.data.data;
+}
+
+const OBJECT_ID_RE = /^[0-9a-fA-F]{24}$/;
+const ASSET_PATH_RE = /\/api\/v1\/assets\/([0-9a-fA-F]{24})(?:\/content)?(?:\?([^#]*))?$/i;
+
+/**
+ * Normalize an Asset ID or URL to the configured API base URL's GridFS content endpoint
+ * (`${apiBaseUrl}/api/v1/assets/${id}/content`), stripping stale localhost origins and
+ * query-string auth tokens so image fetches always use authenticated Bearer headers.
+ */
+export function resolveGridFsAssetUrl(
+  apiBaseUrl: string,
+  assetIdOrUrl: string,
+  variant?: string,
+): string {
+  const raw = assetIdOrUrl.trim();
+  if (!raw) return '';
+  if (raw.startsWith('data:') || raw.startsWith('blob:')) return raw;
+
+  const base = apiBaseUrl.replace(/\/+$/, '');
+
+  if (OBJECT_ID_RE.test(raw)) {
+    const qs = variant ? `?variant=${encodeURIComponent(variant)}` : '';
+    return `${base}/api/v1/assets/${raw}/content${qs}`;
+  }
+
+  const assetMatch = raw.match(ASSET_PATH_RE);
+  if (assetMatch?.[1]) {
+    const id = assetMatch[1];
+    let resolvedVariant = variant;
+    if (!resolvedVariant && assetMatch[2]) {
+      resolvedVariant = new URLSearchParams(assetMatch[2]).get('variant') ?? undefined;
+    }
+    const qs = resolvedVariant ? `?variant=${encodeURIComponent(resolvedVariant)}` : '';
+    return `${base}/api/v1/assets/${id}/content${qs}`;
+  }
+
+  if (raw.startsWith('/uploads/')) {
+    return `${base}${raw}`;
+  }
+
+  try {
+    const parsed = new URL(raw);
+    if (parsed.pathname.startsWith('/uploads/')) {
+      return `${base}${parsed.pathname}`;
+    }
+  } catch {
+    // Non-absolute path (e.g. static public SVG like /assets/borders/...)
+  }
+
+  return raw;
+}
+
+/**
+ * Build an authenticated binary image fetcher backed by the shared Axios client
+ * (Bearer auth + single-flight refresh -> Blob) with explicit GridFS error messages.
+ */
+export function createAuthenticatedImageFetcher(
+  client: AxiosInstance,
+  apiBaseUrl: string,
+): (url: string) => Promise<Blob> {
+  const base = apiBaseUrl.replace(/\/+$/, '');
+
+  return async (inputUrl: string): Promise<Blob> => {
+    const target = resolveGridFsAssetUrl(base, inputUrl);
+    if (!target) {
+      throw new Error('Missing image asset reference.');
+    }
+
+    if (target.startsWith('data:') || target.startsWith('blob:') || target.startsWith('/assets/')) {
+      const res = await fetch(target);
+      if (!res.ok) {
+        throw new Error(`Could not load local image asset (${res.status}).`);
+      }
+      const blob = await res.blob();
+      if (!blob || blob.size === 0) {
+        throw new Error('Image content is empty or invalid.');
+      }
+      return blob;
+    }
+
+    const isApiAsset =
+      target.startsWith(`${base}/api/v1/`) ||
+      target.startsWith(`${base}/uploads/`) ||
+      target.startsWith('/api/v1/');
+
+    if (!isApiAsset) {
+      const res = await fetch(target, { mode: 'cors', credentials: 'omit' });
+      if (!res.ok) {
+        throw new Error(`Failed to fetch external image (${res.status}).`);
+      }
+      const blob = await res.blob();
+      if (!blob || blob.size === 0) {
+        throw new Error('Image content is empty or invalid.');
+      }
+      return blob;
+    }
+
+    try {
+      const requestUrl = target.startsWith(`${base}/api/v1/`)
+        ? target.slice(`${base}/api/v1`.length)
+        : target;
+      const response = await client.get<ArrayBuffer>(requestUrl, {
+        responseType: 'arraybuffer',
+      });
+      const contentType = String(response.headers?.['content-type'] ?? '').split(';')[0]?.trim() || 'image/png';
+      if (!contentType.startsWith('image/') && contentType !== 'application/octet-stream') {
+        throw new Error(`Invalid image content type received (${contentType}).`);
+      }
+      const blob = new Blob([response.data], { type: contentType });
+      if (blob.size === 0) {
+        throw new Error('GridFS returned empty image data.');
+      }
+      return blob;
+    } catch (err) {
+      if (axios.isAxiosError(err)) {
+        const status = err.response?.status;
+        if (status === 401) {
+          throw new Error('Authentication expired while loading image. Please sign in again and retry.');
+        }
+        if (status === 403) {
+          throw new Error('You do not have permission to access this private image asset.');
+        }
+        if (status === 404) {
+          throw new Error('Image asset or GridFS binary was not found.');
+        }
+        if (status === 503) {
+          throw new Error('Image storage is temporarily unavailable. Please try again.');
+        }
+        if (!err.response || err.code === 'ERR_NETWORK' || err.code === 'ECONNABORTED') {
+          throw new Error('Network or CORS failure while loading image from GridFS. Please retry.');
+        }
+      }
+      throw err instanceof Error ? err : new Error('Failed to load image from GridFS.');
+    }
+  };
 }

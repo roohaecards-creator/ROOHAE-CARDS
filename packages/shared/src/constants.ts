@@ -76,9 +76,11 @@ export const REPLACEMENT_MIME_TYPES = ['image/png', 'image/jpeg', 'image/webp'] 
 export const REPLACEMENT_ACCEPT = ['png', 'jpg', 'jpeg', 'webp'] as const;
 export const REPLACEMENT_MAX_MB = 10;
 
-// AUTOSAVE DEBOUNCE INTERVAL:
-// Used by ProjectEditor and TemplateEditor to batch debounce background saves.
-export const AUTOSAVE_INTERVAL_MS = 4000;
+// AUTOSAVE DEBOUNCE & MAX-WAIT INTERVALS:
+// Used by SaveManager across ProjectEditor and TemplateEditor to debounce edits and bound dirty duration.
+export const AUTOSAVE_DEBOUNCE_MS = 1000;
+export const AUTOSAVE_MAX_WAIT_MS = 5000;
+export const AUTOSAVE_INTERVAL_MS = AUTOSAVE_DEBOUNCE_MS;
 
 /** Convert a category dimension to pixels at 300 DPI for print units. */
 // UNIT CONVERSION HELPER:

@@ -15,14 +15,14 @@
  */
 
 import { Type } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import type { EditableField, RoohaeEditor } from '@roohae/editor-sdk';
 import { cn } from '../lib/cn';
 import { EmptyState, Input, Label } from '../components/basics';
 
 // EDITABLE FIELDS PANEL:
 // Simplifies card personalization by exposing form-like inputs for all customizable card text.
-export function EditableFieldsPanel({
+export const EditableFieldsPanel = memo(function EditableFieldsPanel({
   editor,
   fields,
 }: {
@@ -97,4 +97,4 @@ export function EditableFieldsPanel({
       )}
     </div>
   );
-}
+});

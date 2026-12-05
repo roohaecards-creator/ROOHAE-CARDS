@@ -14,19 +14,21 @@
  * - apps/admin & apps/user (handles onBack, onPreview, and title mutations)
  */
 
-import { ArrowLeft, Check, ChevronRight, CloudUpload, Keyboard, Loader2, Monitor, Redo2, Share2, Undo2 } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { ArrowLeft, Check, ChevronRight, Keyboard, Loader2, Monitor, Redo2, Share2, Undo2, WifiOff } from 'lucide-react';
+import { memo, type ReactNode } from 'react';
 import type { RoohaeEditor } from '@roohae/editor-sdk';
 import { Button } from '../components/basics';
 import { Tip } from '../components/overlays';
+import type { SaveStatus } from '../lib/save-controller';
 
-export type SaveStatus = 'saved' | 'saving' | 'dirty' | 'error';
+export type { SaveStatus };
 
 const SAVE_DOT: Record<SaveStatus, string> = {
   saved: 'bg-[#4F7A5A]',
   saving: 'bg-[#C5A572] animate-pulse',
   dirty: 'bg-[#C5A572]',
   error: 'bg-[#B35B5B]',
+  offline: 'bg-[#8C7B65]',
 };
 
 const SAVE_TEXT: Record<SaveStatus, string> = {
@@ -34,9 +36,18 @@ const SAVE_TEXT: Record<SaveStatus, string> = {
   saving: 'Saving…',
   dirty: 'Unsaved changes',
   error: 'Save failed',
+  offline: 'Offline · Sync pending',
 };
 
-export function EditorTopBar({
+function formatSavedTimestamp(ts: number): string {
+  try {
+    return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return '';
+  }
+}
+
+export const EditorTopBar = memo(function EditorTopBar({
   title,
   onTitleChange,
   onBack,
@@ -45,6 +56,9 @@ export function EditorTopBar({
   canUndo,
   canRedo,
   saveStatus,
+  lastSavedAt,
+  saveError,
+  onRetrySave,
   actions,
 }: {
   title: string;
@@ -55,80 +69,39 @@ export function EditorTopBar({
   canUndo: boolean;
   canRedo: boolean;
   saveStatus?: SaveStatus;
+  lastSavedAt?: number | null;
+  saveError?: string | null;
+  onRetrySave?: () => void;
   actions?: ReactNode;
 }) {
   return (
-    <header className="flex h-[64px] shrink-0 items-center border-b border-[#E7DDD6] bg-[#FFFDF9] px-4 shadow-sm">
+    <header className="flex h-[64px] w-full min-w-0 shrink-0 items-center justify-between gap-2 overflow-hidden border-b border-[#E7DDD6] bg-[#FFFDF9] px-3 sm:px-4 shadow-sm">
 
-      {/* ── Left: back + breadcrumb + undo/redo ── */}
-      <div className="flex flex-1 items-center gap-3">
-        {/**
-         * BUTTON: Back
-         *
-         * LOCATION:
-         * TopBar Left Rail
-         *
-         * COMPONENT:
-         * EditorTopBar (Button)
-         *
-         * CLICK HANDLER:
-         * onBack()
-         *
-         * FLOW:
-         * Button
-         * → onBack()
-         * → persist(true) [Triggered by parent page]
-         * → router.push('/templates' or '/projects')
-         *
-         * PURPOSE:
-         * Saves any pending changes and navigates user back to the list view.
-         */ }
+      {/* ── Left: back + breadcrumb + undo/redo + document title ── */}
+      <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2">
         <Tip label="Back to templates">
           <Button
             variant="ghost"
             size="icon-sm"
             onClick={onBack}
             aria-label="Back"
-            className="text-[#6B6B6B] hover:text-[#1F1F1F] hover:bg-[#F8F4EF] rounded-xl"
+            className="shrink-0 text-[#6B6B6B] hover:text-[#1F1F1F] hover:bg-[#F8F4EF] rounded-xl"
           >
             <ArrowLeft className="h-4 w-4" />
           </Button>
         </Tip>
 
         {/* Breadcrumb */}
-        <div className="flex items-center gap-1.5 text-[12px] text-[#6B6B6B]">
-          <span className="hover:text-[#1F1F1F] cursor-pointer transition-colors" onClick={onBack}>Templates</span>
-          <ChevronRight className="h-3 w-3 text-[#C5A572]/60" />
-          <span className="text-[#1F1F1F] font-medium truncate max-w-[120px]">{title || 'Untitled'}</span>
+        <div className="hidden xl:flex min-w-0 items-center gap-1.5 text-[12px] text-[#6B6B6B]">
+          <span className="shrink-0 hover:text-[#1F1F1F] cursor-pointer transition-colors" onClick={onBack}>Templates</span>
+          <ChevronRight className="h-3 w-3 shrink-0 text-[#C5A572]/60" />
+          <span className="text-[#1F1F1F] font-medium truncate max-w-[110px]">{title || 'Untitled'}</span>
         </div>
 
-        <div className="h-5 w-px bg-[#E7DDD6]" />
+        <div className="hidden xl:block h-5 w-px shrink-0 bg-[#E7DDD6]" />
 
         {/* Undo / Redo */}
-        <div className="flex items-center gap-0.5">
-          {/**
-           * BUTTON: Undo
-           *
-           * LOCATION:
-           * TopBar History Group
-           *
-           * COMPONENT:
-           * EditorTopBar (Button)
-           *
-           * CLICK HANDLER:
-           * editor?.undo()
-           *
-           * FLOW:
-           * Button
-           * → editor?.undo()
-           * → HistoryManager.undo()
-           * → canvas.loadFromJSON(previousSnapshot)
-           * → canvas.renderAll()
-           * → emitter.emit('history:change')
-           *
-           * PURPOSE:
-           * Reverts canvas state to the preceding snapshot in the history stack.
-           */ }
+        <div className="flex shrink-0 items-center gap-0.5">
           <Tip label="Undo (Ctrl+Z)">
             <Button
               variant="ghost"
@@ -142,29 +115,6 @@ export function EditorTopBar({
             </Button>
           </Tip>
 
-          {/**
-           * BUTTON: Redo
-           *
-           * LOCATION:
-           * TopBar History Group
-           *
-           * COMPONENT:
-           * EditorTopBar (Button)
-           *
-           * CLICK HANDLER:
-           * editor?.redo()
-           *
-           * FLOW:
-           * Button
-           * → editor?.redo()
-           * → HistoryManager.redo()
-           * → canvas.loadFromJSON(nextSnapshot)
-           * → canvas.renderAll()
-           * → emitter.emit('history:change')
-           *
-           * PURPOSE:
-           * Re-applies the next forward snapshot from the redo history stack.
-           */ }
           <Tip label="Redo (Ctrl+Y)">
             <Button
               variant="ghost"
@@ -178,69 +128,63 @@ export function EditorTopBar({
             </Button>
           </Tip>
         </div>
+
+        <div className="h-5 w-px shrink-0 bg-[#E7DDD6]" />
+
+        {/* Document title (controlled max width, shrinks gracefully on smaller viewports) */}
+        <div className="flex min-w-0 flex-1 items-center justify-start xl:justify-center">
+          <input
+            value={title}
+            readOnly={!onTitleChange}
+            onChange={(e) => onTitleChange?.(e.target.value)}
+            className="w-full min-w-[90px] max-w-[190px] truncate rounded-xl border border-transparent bg-transparent px-2.5 py-1.5 text-left xl:text-center text-[13px] sm:text-[14px] font-semibold text-[#1F1F1F] tracking-tight hover:border-[#E7DDD6] hover:bg-[#F8F4EF] focus:border-[#C5A572] focus:outline-none focus:ring-2 focus:ring-[#C5A572]/20 transition-all"
+            aria-label="Design title"
+            spellCheck={false}
+          />
+        </div>
       </div>
 
-      {/* ── Center: editable title ── */}
-      <div className="flex items-center justify-center">
-        <input
-          value={title}
-          readOnly={!onTitleChange}
-          onChange={(e) => onTitleChange?.(e.target.value)}
-          className="w-56 truncate rounded-2xl border border-transparent bg-transparent px-4 py-2 text-center text-[14px] font-semibold text-[#1F1F1F] tracking-tight hover:border-[#E7DDD6] hover:bg-[#F8F4EF] focus:border-[#C5A572] focus:outline-none focus:ring-2 focus:ring-[#C5A572]/20 transition-all"
-          aria-label="Design title"
-          spellCheck={false}
-        />
-      </div>
-
-      {/* ── Right: save status + preview + share + actions ── */}
-      <div className="flex flex-1 items-center justify-end gap-2">
+      {/* ── Right: save status + preview/shortcuts/share + status/save/download/publish ── */}
+      <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
 
         {/* Save status pill */}
         {saveStatus && (
-          <div className="hidden sm:flex items-center gap-2 rounded-full bg-[#F8F4EF] border border-[#E7DDD6] px-3 py-1.5">
-            <span className={`h-2 w-2 rounded-full ${SAVE_DOT[saveStatus]} transition-colors`} />
+          <div
+            title={saveError ? saveError : undefined}
+            className="hidden md:flex shrink-0 items-center gap-1.5 rounded-full bg-[#F8F4EF] border border-[#E7DDD6] px-2.5 py-1"
+          >
+            <span className={`h-2 w-2 shrink-0 rounded-full ${SAVE_DOT[saveStatus]} transition-colors`} />
             <span className="text-[11px] font-medium text-[#6B6B6B] whitespace-nowrap">
-              {SAVE_TEXT[saveStatus]}
+              {saveStatus === 'saved' && lastSavedAt
+                ? `${SAVE_TEXT.saved} · ${formatSavedTimestamp(lastSavedAt)}`
+                : SAVE_TEXT[saveStatus]}
             </span>
-            {saveStatus === 'saving' && <Loader2 className="h-3 w-3 animate-spin text-[#C5A572]" />}
-            {saveStatus === 'saved' && <Check className="h-3 w-3 text-[#4F7A5A]" />}
+            {saveStatus === 'saving' && <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[#C5A572]" />}
+            {saveStatus === 'saved' && <Check className="h-3 w-3 shrink-0 text-[#4F7A5A]" />}
+            {saveStatus === 'offline' && <WifiOff className="h-3 w-3 shrink-0 text-[#8C7B65]" />}
+            {(saveStatus === 'error' || saveStatus === 'offline') && onRetrySave && (
+              <button
+                type="button"
+                onClick={onRetrySave}
+                className="text-[11px] font-semibold text-[#B35B5B] underline underline-offset-2 hover:text-[#8F3E3E] shrink-0"
+              >
+                Retry
+              </button>
+            )}
           </div>
         )}
 
-        <div className="h-5 w-px bg-[#E7DDD6]" />
+        <div className="hidden md:block h-5 w-px shrink-0 bg-[#E7DDD6]" />
 
         {/* Preview */}
         {onPreview && (
-          /**
-           * BUTTON: Preview
-           *
-           * LOCATION:
-           * TopBar Right Rail Actions
-           *
-           * COMPONENT:
-           * EditorTopBar (Button)
-           *
-           * CLICK HANDLER:
-           * onPreview()
-           *
-           * FLOW:
-           * Button
-           * → onPreview()
-           * → openPreview() [in TemplateEditorPage / ProjectEditor]
-           * → ExportService.preview(doc, pageIndex)
-           * → StaticCanvas offscreen render
-           * → setPreviewUrls(urls) & setPreviewOpen(true)
-           * → Dialog modal opens with card flip inspection
-           *
-           * PURPOSE:
-           * Renders and opens the multi-page design in a modal dialog.
-           */
           <Tip label="Preview design">
             <Button
               variant="ghost"
               size="icon-sm"
               onClick={onPreview}
-              className="text-[#6B6B6B] hover:text-[#1F1F1F] hover:bg-[#F8F4EF] rounded-xl"
+              aria-label="Preview design"
+              className="shrink-0 text-[#6B6B6B] hover:text-[#1F1F1F] hover:bg-[#F8F4EF] rounded-xl"
             >
               <Monitor className="h-4 w-4" />
             </Button>
@@ -249,23 +193,33 @@ export function EditorTopBar({
 
         {/* Keyboard shortcuts */}
         <Tip label="Keyboard shortcuts">
-          <Button variant="ghost" size="icon-sm" className="text-[#6B6B6B] hover:text-[#1F1F1F] hover:bg-[#F8F4EF] rounded-xl">
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Keyboard shortcuts"
+            className="hidden 2xl:inline-flex shrink-0 text-[#6B6B6B] hover:text-[#1F1F1F] hover:bg-[#F8F4EF] rounded-xl"
+          >
             <Keyboard className="h-4 w-4" />
           </Button>
         </Tip>
 
         {/* Share */}
         <Tip label="Share">
-          <Button variant="ghost" size="icon-sm" className="text-[#6B6B6B] hover:text-[#1F1F1F] hover:bg-[#F8F4EF] rounded-xl">
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Share"
+            className="hidden 2xl:inline-flex shrink-0 text-[#6B6B6B] hover:text-[#1F1F1F] hover:bg-[#F8F4EF] rounded-xl"
+          >
             <Share2 className="h-4 w-4" />
           </Button>
         </Tip>
 
-        <div className="h-5 w-px bg-[#E7DDD6]" />
+        <div className="h-5 w-px shrink-0 bg-[#E7DDD6]" />
 
-        {/* Publish & custom actions */}
-        <div className="flex items-center gap-2">{actions}</div>
+        {/* Published badge, Save, Download, Publish/Unpublish */}
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2 whitespace-nowrap">{actions}</div>
       </div>
     </header>
   );
-}
+});

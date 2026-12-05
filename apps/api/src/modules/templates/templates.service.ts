@@ -24,11 +24,15 @@ import {
   type DesignDocument,
   type DesignObject,
   type DesignPage,
+  type Role,
+  type SyncTemplateThumbnailInput,
   type TemplateStatus,
   type UpdateTemplateInput,
 } from '@roohae/shared';
 import { ApiError } from '../../lib/errors';
+import { logger } from '../../lib/logger';
 import { uniqueSlug } from '../../lib/slug';
+import { signMediaToken } from '../../lib/tokens';
 import type { PageParams } from '../../lib/http';
 import { TemplateModel, type TemplateDocument } from './template.model';
 import { CategoryModel } from '../categories/category.model';
@@ -42,16 +46,29 @@ const VALID_TRANSITIONS: Record<TemplateStatus, TemplateStatus[]> = {
   archived: ['draft'],
 };
 
+interface TemplateViewer {
+  userId: string;
+  role: Role;
+}
+
 function serializeTemplateJson(
   doc: TemplateDocument | Record<string, unknown>,
+  viewer?: TemplateViewer,
 ): Record<string, unknown> {
   const json =
     typeof (doc as TemplateDocument).toJSON === 'function'
       ? ((doc as TemplateDocument).toJSON() as Record<string, unknown>)
       : { ...(doc as Record<string, unknown>) };
+  json.revision = typeof json.revision === 'number' ? json.revision : 0;
   if (typeof json.thumbnailAssetId === 'string' && json.thumbnailAssetId) {
+    const isPublished = json.status === 'published';
+    const token =
+      !isPublished && viewer
+        ? signMediaToken(viewer.userId, viewer.role, json.thumbnailAssetId)
+        : undefined;
     json.thumbnailUrl = getStorage().publicAssetUrl(json.thumbnailAssetId, {
       variant: 'thumbnail',
+      token,
     });
   }
   return json;
@@ -75,38 +92,162 @@ export class TemplatesService {
     await activityService.log(adminId, 'admin', 'template.create', 'template', template.id, {
       title: template.title,
     });
-    return serializeTemplateJson(template);
+    return serializeTemplateJson(template, { userId: adminId, role: 'admin' });
   }
 
   async update(adminId: string, id: string, input: UpdateTemplateInput) {
-    const template = await TemplateModel.findById(id).exec();
-    if (!template) throw ApiError.notFound('Template');
+    if (input.thumbnail !== undefined && input.document === undefined) {
+      throw ApiError.badRequest('Thumbnail updates must include the matching design document');
+    }
 
-    if (input.title !== undefined) template.title = input.title;
-    if (input.tags !== undefined) template.tags = input.tags;
+    const existing = await TemplateModel.findById(id).exec();
+    if (!existing) throw ApiError.notFound('Template');
+
+    const currentRevision = existing.revision ?? 0;
+    if (input.expectedRevision !== undefined && currentRevision !== input.expectedRevision) {
+      throw ApiError.conflict(
+        'This template was updated in another session. Reload the latest version before saving.',
+        { serverRevision: currentRevision, updatedAt: existing.updatedAt },
+      );
+    }
+
+    const setFields: Record<string, unknown> = {};
+    if (input.title !== undefined) setFields.title = input.title;
+    if (input.tags !== undefined) setFields.tags = input.tags;
     if (input.categoryId !== undefined) {
       const category = await CategoryModel.findById(input.categoryId).exec();
       if (!category) throw ApiError.notFound('Category');
-      template.categoryId = category._id as never;
+      setFields.categoryId = category._id;
     }
     if (input.document !== undefined) {
-      template.document = input.document;
-      template.assetIds = collectAssetIds(input.document);
-      template.fontFamilies = collectFontFamilies(input.document);
-      template.markModified('document');
-    }
-    if (input.thumbnail) {
-      const asset = await assetsService.uploadDataUrl(adminId, input.thumbnail, `tpl-${template.id}`, {
-        actorRole: 'admin',
-        templateId: template.id,
-      });
-      template.thumbnailAssetId = asset.id;
-      template.thumbnailUrl =
-        asset.variants.find((v) => v.name === 'thumbnail')?.url ?? asset.url;
+      setFields.document = input.document;
+      setFields.assetIds = collectAssetIds(input.document);
+      setFields.fontFamilies = collectFontFamilies(input.document);
     }
 
-    await template.save();
-    return serializeTemplateJson(template);
+    const filter: Record<string, unknown> = { _id: id };
+    if (input.expectedRevision !== undefined) {
+      filter.$or =
+        input.expectedRevision === 0
+          ? [{ revision: 0 }, { revision: { $exists: false } }]
+          : [{ revision: input.expectedRevision }];
+    }
+
+    let updated = await TemplateModel.findOneAndUpdate(
+      filter,
+      {
+        ...(Object.keys(setFields).length > 0 ? { $set: setFields } : {}),
+        $inc: { revision: 1 },
+      },
+      { new: true },
+    ).exec();
+
+    if (!updated) {
+      const latest = await TemplateModel.findById(id).exec();
+      if (!latest) throw ApiError.notFound('Template');
+      throw ApiError.conflict(
+        'This template was updated in another session. Reload the latest version before saving.',
+        { serverRevision: latest.revision ?? 0, updatedAt: latest.updatedAt },
+      );
+    }
+
+    // Generate and link thumbnail ONLY after the document revision is committed.
+    // A thumbnail upload failure must NOT undo or fail the persisted document response.
+    let thumbnailSynced = true;
+    if (input.thumbnail) {
+      const savedRevision = updated.revision ?? 0;
+      try {
+        const asset = await assetsService.uploadDataUrl(
+          adminId,
+          input.thumbnail,
+          `tpl-${updated.id}-r${savedRevision}`,
+          {
+            actorRole: 'admin',
+            templateId: updated.id,
+          },
+        );
+        const thumbnailUrl =
+          asset.variants.find((v) => v.name === 'thumbnail')?.url ?? asset.url;
+        const withThumb = await TemplateModel.findOneAndUpdate(
+          { _id: id, revision: savedRevision },
+          { $set: { thumbnailAssetId: asset.id, thumbnailUrl, thumbnailRevision: savedRevision } },
+          { new: true },
+        ).exec();
+        if (withThumb) {
+          updated = withThumb;
+        }
+      } catch (err) {
+        thumbnailSynced = false;
+        logger.warn({ err, templateId: id, savedRevision }, 'Thumbnail generation skipped after durable save');
+      }
+    }
+
+    const serialized = serializeTemplateJson(updated, { userId: adminId, role: 'admin' });
+    return {
+      ...serialized,
+      documentType: 'template' as const,
+      savedAt:
+        updated.updatedAt instanceof Date
+          ? updated.updatedAt.toISOString()
+          : new Date().toISOString(),
+      thumbnailSynced,
+    };
+  }
+
+  /** Attach a rendered thumbnail to an exact confirmed document revision. */
+  async syncThumbnail(adminId: string, id: string, input: SyncTemplateThumbnailInput) {
+    const existing = await TemplateModel.findById(id).exec();
+    if (!existing) throw ApiError.notFound('Template');
+    const currentRevision = existing.revision ?? 0;
+    if (currentRevision !== input.revision) {
+      throw ApiError.conflict(
+        'Cannot attach thumbnail to an outdated template revision.',
+        { serverRevision: currentRevision, updatedAt: existing.updatedAt },
+      );
+    }
+
+    const asset = await assetsService.uploadDataUrl(
+      adminId,
+      input.thumbnail,
+      `tpl-${existing.id}-r${input.revision}`,
+      {
+        actorRole: 'admin',
+        templateId: existing.id,
+      },
+    );
+    const thumbnailUrl =
+      asset.variants.find((v) => v.name === 'thumbnail')?.url ?? asset.url;
+
+    const updated = await TemplateModel.findOneAndUpdate(
+      {
+        _id: id,
+        revision: input.revision,
+        $or: [
+          { thumbnailRevision: { $exists: false } },
+          { thumbnailRevision: { $lte: input.revision } },
+        ],
+      },
+      { $set: { thumbnailAssetId: asset.id, thumbnailUrl, thumbnailRevision: input.revision } },
+      { new: true },
+    ).exec();
+
+    if (!updated) {
+      const latest = await TemplateModel.findById(id).exec();
+      throw ApiError.conflict(
+        'Template revision changed while syncing thumbnail.',
+        { serverRevision: latest?.revision ?? 0, updatedAt: latest?.updatedAt },
+      );
+    }
+
+    return {
+      ...serializeTemplateJson(updated, { userId: adminId, role: 'admin' }),
+      documentType: 'template' as const,
+      savedAt:
+        updated.updatedAt instanceof Date
+          ? updated.updatedAt.toISOString()
+          : new Date().toISOString(),
+      thumbnailSynced: true,
+    };
   }
 
   async setStatus(adminId: string, id: string, status: TemplateStatus) {
@@ -126,7 +267,7 @@ export class TemplatesService {
     await activityService.log(adminId, 'admin', `template.${status}`, 'template', id, {
       title: template.title,
     });
-    return serializeTemplateJson(template);
+    return serializeTemplateJson(template, { userId: adminId, role: 'admin' });
   }
 
   async duplicate(adminId: string, id: string) {
@@ -151,7 +292,7 @@ export class TemplatesService {
       createdBy: adminId,
     });
     await activityService.log(adminId, 'admin', 'template.duplicate', 'template', copy.id);
-    return serializeTemplateJson(copy);
+    return serializeTemplateJson(copy, { userId: adminId, role: 'admin' });
   }
 
   async remove(adminId: string, id: string) {
@@ -168,6 +309,7 @@ export class TemplatesService {
   async paginate(
     params: PageParams,
     filters: { status?: string; categoryId?: string; publishedOnly?: boolean },
+    viewer?: TemplateViewer,
   ) {
     const filter: Record<string, unknown> = {};
     if (filters.publishedOnly) filter.status = 'published';
@@ -193,7 +335,7 @@ export class TemplatesService {
 
     return {
       items: items.map((t) => {
-        const json = serializeTemplateJson(t);
+        const json = serializeTemplateJson(t, viewer);
         const populated = json.categoryId as Record<string, unknown> | null;
         if (populated && typeof populated === 'object') {
           json.category = { ...populated, id: String(populated._id ?? populated.id) };
@@ -213,8 +355,8 @@ export class TemplatesService {
     return template;
   }
 
-  serialize(doc: TemplateDocument): Record<string, unknown> {
-    return serializeTemplateJson(doc);
+  serialize(doc: TemplateDocument, viewer?: TemplateViewer): Record<string, unknown> {
+    return serializeTemplateJson(doc, viewer);
   }
 }
 

@@ -17,6 +17,8 @@ export {
   createApiClient,
   apiErrorMessage,
   unwrap,
+  resolveGridFsAssetUrl,
+  createAuthenticatedImageFetcher,
   type RoohaeApiClient,
   type TokenStore,
 } from './lib/api';
@@ -25,15 +27,32 @@ export { AppProviders } from './lib/providers';
 export {
   saveEditorRecoveryDraft,
   loadEditorRecoveryDraft,
+  loadBestRecoveryDraft,
   clearEditorRecoveryDraft,
+  evaluateRecoveryDraft,
   useSessionKeepAlive,
   type EditorRecoveryDraft,
+  type RecoveryDecision,
+  type RecoveryDocumentType,
 } from './lib/editor-recovery';
+export {
+  SaveController,
+  type SaveConflictInfo,
+  type SaveDiagnosticEvent,
+  type SaveLifecycleState,
+  type SaveStateSnapshot,
+  type SavePerformArgs,
+  type SavePerformResult,
+  type SaveControllerHandlers,
+  type SaveControllerOptions,
+} from './lib/save-controller';
+export { useEditorSaveManager, type UseEditorSaveManagerOptions } from './lib/save-manager';
 
 // primitives
 export * from './components/basics';
 export * from './components/overlays';
 export * from './components/controls';
+export { GridFsThumbnail, type GridFsThumbnailProps } from './components/GridFsThumbnail';
 
 // editor
 export { EditorWorkspace, type EditorWorkspaceProps } from './editor/EditorWorkspace';
@@ -51,3 +70,7 @@ export {
   SessionRecoveryDialog,
   type SessionRecoveryDialogProps,
 } from './editor/SessionRecoveryDialog';
+export {
+  SaveConflictDialog,
+  type SaveConflictDialogProps,
+} from './editor/SaveConflictDialog';

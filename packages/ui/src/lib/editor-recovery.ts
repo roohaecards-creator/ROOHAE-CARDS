@@ -2,12 +2,13 @@
 
 /**
  * FILE PURPOSE:
- * Unsaved design recovery storage and background session keep-alive helpers for Editors.
+ * Unsaved design recovery storage (IndexedDB primary + localStorage fallback)
+ * and background session keep-alive helpers for Editors.
  *
  * MAIN RESPONSIBILITY:
- * Persists emergency unsaved design drafts locally if autosave fails or a session expires,
- * restores unsaved drafts cleanly on editor mount, and proactively refreshes access tokens
- * during prolonged open editor sessions.
+ * Persists emergency unsaved design drafts asynchronously in IndexedDB so large
+ * designs and multi-tab sessions never fail due to 5MB localStorage limits or block
+ * drag frames, restores drafts safely with revision comparisons, and keeps tokens fresh.
  *
  * CONNECTED SYSTEMS:
  * - packages/ui/src/lib/api.ts (RoohaeApiClient.ensureFreshAccessToken)
@@ -16,24 +17,118 @@
  */
 
 import { useEffect } from 'react';
-import type { DesignDocument } from '@roohae/shared';
 import type { RoohaeApiClient } from './api';
+import type { EditorRecoveryDraft } from './recovery-logic';
 
-export interface EditorRecoveryDraft {
-  title: string;
-  document: DesignDocument;
-  savedAt: number;
-}
+export {
+  evaluateRecoveryDraft,
+  type EditorRecoveryDraft,
+  type RecoveryDecision,
+  type RecoveryDocumentType,
+} from './recovery-logic';
 
 const RECOVERY_PREFIX = 'roohae_editor_recovery:';
+const IDB_NAME = 'roohae_recovery_db';
+const IDB_STORE = 'drafts';
 const KEEPALIVE_INTERVAL_MS = 4 * 60 * 1000;
+
+function openRecoveryDb(): Promise<IDBDatabase | null> {
+  if (typeof window === 'undefined' || typeof window.indexedDB === 'undefined') {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    try {
+      const req = window.indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE, { keyPath: 'key' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbPut(key: string, draft: EditorRecoveryDraft): Promise<void> {
+  const db = await openRecoveryDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).put({ key, draft });
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
+}
+
+async function idbGet(key: string): Promise<EditorRecoveryDraft | null> {
+  const db = await openRecoveryDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly');
+      const req = tx.objectStore(IDB_STORE).get(key);
+      req.onsuccess = () => {
+        db.close();
+        const record = req.result as { draft?: EditorRecoveryDraft } | undefined;
+        resolve(record?.draft ?? null);
+      };
+      req.onerror = () => {
+        db.close();
+        resolve(null);
+      };
+    } catch {
+      db.close();
+      resolve(null);
+    }
+  });
+}
+
+async function idbDelete(key: string): Promise<void> {
+  const db = await openRecoveryDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, 'readwrite');
+      tx.objectStore(IDB_STORE).delete(key);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
+}
 
 export function saveEditorRecoveryDraft(key: string, draft: EditorRecoveryDraft): void {
   if (typeof window === 'undefined' || !key) return;
+  // Asynchronous IndexedDB primary write (high quota, zero drag jank)
+  void idbPut(key, draft);
+  // Best-effort lightweight synchronous fallback in localStorage
   try {
     window.localStorage.setItem(`${RECOVERY_PREFIX}${key}`, JSON.stringify(draft));
   } catch {
-    // Ignore quota errors on local recovery cache.
+    // Ignore localStorage quota overflow — IndexedDB stores large documents reliably.
   }
 }
 
@@ -52,8 +147,18 @@ export function loadEditorRecoveryDraft(key: string): EditorRecoveryDraft | null
   }
 }
 
+/** Load newest recovery draft across IndexedDB and localStorage fallback. */
+export async function loadBestRecoveryDraft(key: string): Promise<EditorRecoveryDraft | null> {
+  const lsDraft = loadEditorRecoveryDraft(key);
+  const idbDraft = await idbGet(key);
+  if (!idbDraft) return lsDraft;
+  if (!lsDraft) return idbDraft;
+  return idbDraft.savedAt >= lsDraft.savedAt ? idbDraft : lsDraft;
+}
+
 export function clearEditorRecoveryDraft(key: string): void {
   if (typeof window === 'undefined' || !key) return;
+  void idbDelete(key);
   try {
     window.localStorage.removeItem(`${RECOVERY_PREFIX}${key}`);
   } catch {

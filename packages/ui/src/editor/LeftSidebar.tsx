@@ -33,7 +33,7 @@ import {
   Upload,
   Wrench,
 } from 'lucide-react';
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Asset, Font } from '@roohae/shared';
 import type {
   EditableField,
@@ -112,7 +112,7 @@ export interface AssetBrowserProps {
   onUploadBackground?: (file: File) => Promise<{ id: string; url: string }>;
 }
 
-export function EditorLeftSidebar({
+export const EditorLeftSidebar = memo(function EditorLeftSidebar({
   editor,
   sections,
   assetBrowser,
@@ -401,4 +401,4 @@ export function EditorLeftSidebar({
       )}
     </div>
   );
-}
+});

@@ -16,6 +16,7 @@ import { Router } from 'express';
 import type { Request, Response } from 'express';
 import {
   createTemplateSchema,
+  syncTemplateThumbnailSchema,
   updateTemplateSchema,
   updateTemplateStatusSchema,
 } from '@roohae/shared';
@@ -36,11 +37,15 @@ templatesRoutes.get(
   asyncHandler(async (req: Request, res: Response) => {
     const params = parsePagination(req, '-updatedAt');
     const isAdmin = req.auth!.role === 'admin';
-    const { items, total } = await templatesService.paginate(params, {
-      publishedOnly: !isAdmin,
-      status: isAdmin && typeof req.query.status === 'string' ? req.query.status : undefined,
-      categoryId: typeof req.query.categoryId === 'string' ? req.query.categoryId : undefined,
-    });
+    const { items, total } = await templatesService.paginate(
+      params,
+      {
+        publishedOnly: !isAdmin,
+        status: isAdmin && typeof req.query.status === 'string' ? req.query.status : undefined,
+        categoryId: typeof req.query.categoryId === 'string' ? req.query.categoryId : undefined,
+      },
+      { userId: req.auth!.userId, role: req.auth!.role },
+    );
     ok(res, items, buildMeta(params.page, params.limit, total));
   }),
 );
@@ -51,7 +56,7 @@ templatesRoutes.get(
   asyncHandler(async (req: Request, res: Response) => {
     const publishedOnly = req.auth!.role !== 'admin';
     const template = await templatesService.getById(req.params.id!, publishedOnly);
-    ok(res, templatesService.serialize(template));
+    ok(res, templatesService.serialize(template, { userId: req.auth!.userId, role: req.auth!.role }));
   }),
 );
 
@@ -71,6 +76,15 @@ templatesRoutes.patch(
   validate(updateTemplateSchema),
   asyncHandler(async (req: Request, res: Response) => {
     ok(res, await templatesService.update(req.auth!.userId, req.params.id!, req.body));
+  }),
+);
+
+templatesRoutes.patch(
+  '/:id/thumbnail',
+  ...requireAdmin,
+  validate(syncTemplateThumbnailSchema),
+  asyncHandler(async (req: Request, res: Response) => {
+    ok(res, await templatesService.syncThumbnail(req.auth!.userId, req.params.id!, req.body));
   }),
 );
 

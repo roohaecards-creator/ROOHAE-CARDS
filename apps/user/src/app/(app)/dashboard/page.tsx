@@ -19,9 +19,9 @@ import { useRouter } from 'next/navigation';
 import { motion } from 'framer-motion';
 import { LayoutTemplate, Search, Sparkles } from 'lucide-react';
 import type { Template } from '@roohae/shared';
-import { Badge, cn, EmptyState, Skeleton } from '@roohae/ui';
+import { Badge, cn, EmptyState, GridFsThumbnail, Skeleton } from '@roohae/ui';
 import { useCategories, useTemplates } from '@/lib/queries';
-import { useAuthStore } from '@/lib/api';
+import { api, API_BASE_URL, useAuthStore } from '@/lib/api';
 
 export default function DashboardPage() {
   const router = useRouter();
@@ -132,20 +132,19 @@ export default function DashboardPage() {
               >
                 {/* Thumbnail */}
                 <div className="relative aspect-[4/3] w-full overflow-hidden bg-[#F5EFE4] border-b border-[#EADFC8]">
-                  {template.thumbnailUrl ? (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img
-                      src={template.thumbnailUrl}
-                      alt={template.title}
-                      className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                      loading="lazy"
-                      decoding="async"
-                    />
-                  ) : (
-                    <div className="flex h-full items-center justify-center">
-                      <LayoutTemplate className="h-10 w-10 text-[#C5A572]/40" />
-                    </div>
-                  )}
+                  <GridFsThumbnail
+                    apiClient={api}
+                    apiBaseUrl={API_BASE_URL}
+                    thumbnailAssetId={template.thumbnailAssetId}
+                    thumbnailUrl={template.thumbnailUrl}
+                    alt={template.title}
+                    className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                    fallback={
+                      <div className="flex h-full items-center justify-center">
+                        <LayoutTemplate className="h-10 w-10 text-[#C5A572]/40" />
+                      </div>
+                    }
+                  />
 
                   {/* Hover overlay */}
                   <div className="absolute inset-0 flex items-end bg-gradient-to-t from-[#1F1F1F]/60 via-transparent to-transparent p-4 opacity-0 transition-opacity duration-300 group-hover:opacity-100">

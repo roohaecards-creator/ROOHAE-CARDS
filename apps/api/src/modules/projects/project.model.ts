@@ -30,7 +30,9 @@ export interface ProjectDoc {
   document: DesignDocument;
   thumbnailAssetId?: string;
   thumbnailUrl?: string;
+  thumbnailRevision?: number;
   lastEditedAt: Date;
+  revision: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -49,7 +51,9 @@ const projectSchema = new Schema<ProjectDoc>(
     document: { type: Schema.Types.Mixed, required: true },
     thumbnailAssetId: { type: String },
     thumbnailUrl: { type: String },
+    thumbnailRevision: { type: Number },
     lastEditedAt: { type: Date, default: Date.now },
+    revision: { type: Number, default: 0 },
   },
   {
     timestamps: true,

@@ -64,6 +64,7 @@ export class PenEngine extends BaseTool {
         evented: false,
         roohAssetType: 'pen',
       });
+      (this.activePath as any)._roohTransient = true;
       this.canvas.add(this.activePath);
     } else {
       this.pathData.push(['L', pointer.x, pointer.y]);
@@ -94,9 +95,11 @@ export class PenEngine extends BaseTool {
   private finishPath(): void {
     if (this.isDrawing && this.activePath) {
       // Remove the last moving segment preview
+      delete (this.activePath as any)._roohTransient;
       this.activePath.set({ path: this.pathData as any });
       this.activePath.set({ selectable: true, evented: true });
       this.activePath.setCoords();
+      this.canvas.requestRenderAll();
       this.editor.commit();
     }
     this.isDrawing = false;

@@ -18,7 +18,7 @@
 
 import { use, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { Download, Globe2, RefreshCw } from 'lucide-react';
+import { Download, Globe2, RefreshCw, Save } from 'lucide-react';
 import { toast } from 'sonner';
 import { ExportService, loadFonts, type RoohaeEditor } from '@roohae/editor-sdk';
 import {
@@ -26,6 +26,7 @@ import {
   Badge,
   Button,
   clearEditorRecoveryDraft,
+  createAuthenticatedImageFetcher,
   Dialog,
   DialogContent,
   DropdownMenu,
@@ -34,20 +35,24 @@ import {
   DropdownMenuTrigger,
   EditorSkeleton,
   EditorWorkspace,
-  loadEditorRecoveryDraft,
+  evaluateRecoveryDraft,
+  loadBestRecoveryDraft,
+  resolveGridFsAssetUrl,
+  SaveConflictDialog,
   saveEditorRecoveryDraft,
   SessionRecoveryDialog,
+  type EditorRecoveryDraft,
+  useEditorSaveManager,
   useSessionKeepAlive,
-  type SaveStatus,
 } from '@roohae/ui';
-import { api, useAuthStore } from '@/lib/api';
+import { api, API_BASE_URL, useAuthStore } from '@/lib/api';
 import {
-  AUTOSAVE_INTERVAL_MS,
   collectAssetIds,
   EXPORT_FORMATS,
   type ExportFormat,
   isIconAsset,
   isImageAsset,
+  type Template,
 } from '@roohae/shared';
 import {
   useFonts,
@@ -55,10 +60,14 @@ import {
   useResolveAssets,
   useSaveTemplate,
   useSetTemplateStatus,
+  useSyncTemplateThumbnail,
   useTemplate,
   useUploadAssets,
   useUploadGeneratedAsset,
 } from '@/lib/queries';
+
+const TEMPLATE_SIDEBAR_SECTIONS = ['text', 'shapes', 'images', 'tools', 'background', 'layers'] as const;
+const SIDEBAR_SECTIONS = [...TEMPLATE_SIDEBAR_SECTIONS];
 
 export default function TemplateEditorPage({
   params,
@@ -70,7 +79,7 @@ export default function TemplateEditorPage({
   const { user, sessionExpired, setSession, clear } = useAuthStore();
   useSessionKeepAlive(api, !sessionExpired);
 
-  const { data: template, isLoading } = useTemplate(templateId);
+  const { data: template, isLoading, isFetchedAfterMount, refetch } = useTemplate(templateId);
   const { data: fonts } = useFonts();
   const [assetSearch, setAssetSearch] = useState('');
   const [assetKind, setAssetKind] = useState('');
@@ -85,6 +94,7 @@ export default function TemplateEditorPage({
   const uploadMutation = useUploadAssets();
   const uploadGeneratedMutation = useUploadGeneratedAsset();
   const saveMutation = useSaveTemplate(templateId);
+  const syncThumbnailMutation = useSyncTemplateThumbnail(templateId);
   const statusMutation = useSetTemplateStatus();
 
   // Assets referenced by the document may be outside the browsed pages —
@@ -108,38 +118,149 @@ export default function TemplateEditorPage({
     };
   }, [fonts]);
 
-  // Fabric initializes only once everything it needs is ready.
-  const assetsReady = !template || docAssetIds.length === 0 || Boolean(resolvedDocAssets);
-  const editorReady = Boolean(template) && fontsReady && assetsReady;
-
   const editorRef = useRef<RoohaeEditor | null>(null);
-  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const persistingRef = useRef(false);
-  const pendingThumbRef = useRef<boolean | null>(null);
   const recoveryKey = `tpl:${templateId}`;
-  const recoveredDraft = useMemo(() => loadEditorRecoveryDraft(recoveryKey), [recoveryKey]);
-  const useRecovered = Boolean(
-    recoveredDraft &&
-      template?.updatedAt &&
-      recoveredDraft.savedAt > new Date(template.updatedAt).getTime(),
+  const [recoveredDraft, setRecoveredDraft] = useState<EditorRecoveryDraft | null>(null);
+  const [draftChecked, setDraftChecked] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    void loadBestRecoveryDraft(recoveryKey).then((draft) => {
+      if (!cancelled) {
+        setRecoveredDraft(draft);
+        setDraftChecked(true);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [recoveryKey]);
+
+  // Fabric initializes once fresh server data + fonts + IndexedDB draft check are ready — and NEVER tears down on saves.
+  const assetsReadyNow = !template || docAssetIds.length === 0 || Boolean(resolvedDocAssets);
+  const assetsReadyOnceRef = useRef(false);
+  if (assetsReadyNow) assetsReadyOnceRef.current = true;
+  const editorReady =
+    Boolean(template) &&
+    isFetchedAfterMount &&
+    fontsReady &&
+    draftChecked &&
+    assetsReadyOnceRef.current;
+
+  const recoveryDecision = useMemo(
+    () =>
+      template && isFetchedAfterMount && draftChecked
+        ? evaluateRecoveryDraft(recoveredDraft, template.updatedAt, template.revision)
+        : 'none',
+    [recoveredDraft, template, isFetchedAfterMount, draftChecked],
   );
-  const activeDocument = useRecovered ? recoveredDraft!.document : template?.document;
-  const [saveStatus, setSaveStatus] = useState<SaveStatus>(useRecovered ? 'dirty' : 'saved');
+  const useRecovered = recoveryDecision === 'restore';
+  const resolvedInitialDoc = useRecovered ? recoveredDraft!.document : template?.document;
+  const initialDocumentRef = useRef(resolvedInitialDoc);
+  if (isFetchedAfterMount && draftChecked && resolvedInitialDoc && !initialDocumentRef.current) {
+    initialDocumentRef.current = resolvedInitialDoc;
+  }
+  const activeDocument = initialDocumentRef.current;
   const [previewOpen, setPreviewOpen] = useState(false);
   const [previewUrls, setPreviewUrls] = useState<string[]>([]);
   const [previewFlipped, setPreviewFlipped] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [resolvingConflict, setResolvingConflict] = useState(false);
   const [title, setTitle] = useState('');
+  const titleRef = useRef(title);
+  titleRef.current = title;
+  const initializedRef = useRef(false);
+
+  const {
+    status: saveStatus,
+    hasUnsavedChanges,
+    serverRevision,
+    lastSavedAt,
+    lastError,
+    conflict,
+    markDirty,
+    syncServerRevision,
+    saveNow,
+    retrySave,
+    resolveConflictOverwrite,
+  } = useEditorSaveManager({
+    documentId: templateId,
+    documentType: 'template',
+    authExpired: sessionExpired,
+    performSave: async ({ expectedRevision }) => {
+      const editor = editorRef.current;
+      if (!editor) throw new Error('Editor is not ready');
+      editor.flushPendingCommit();
+      const docSnapshot = editor.getDocument();
+      const saved = await saveMutation.mutateAsync({
+        title: titleRef.current || undefined,
+        document: docSnapshot,
+        ...(expectedRevision !== null ? { expectedRevision } : {}),
+      });
+      return { revision: saved.revision ?? 0, updatedAt: saved.updatedAt };
+    },
+    syncThumbnail: async ({ revision }) => {
+      const editor = editorRef.current;
+      if (!editor) return;
+      await syncThumbnailMutation.mutateAsync({
+        revision,
+        thumbnail: editor.getThumbnail(),
+      });
+    },
+    onDraftBackup: (seq, rev) => {
+      const editor = editorRef.current;
+      if (!editor) return;
+      const doc = editor.getDocument();
+      saveEditorRecoveryDraft(recoveryKey, {
+        documentId: templateId,
+        documentType: 'template',
+        localRevision: seq,
+        assetIds: collectAssetIds(doc),
+        title: titleRef.current,
+        document: doc,
+        savedAt: Date.now(),
+        baseRevision: rev ?? template?.revision,
+      });
+    },
+    onDraftClear: () => clearEditorRecoveryDraft(recoveryKey),
+    onSuccessMessage: () => toast.success('Template saved'),
+    onErrorMessage: (msg) => toast.error(msg),
+    shouldSkipRetry: () => useAuthStore.getState().sessionExpired,
+    shouldDeferAutosave: () => Boolean(editorRef.current?.isActivelyTransforming()),
+    onVisibilityResume: async () => {
+      await api.ensureFreshAccessToken().catch(() => undefined);
+      const res = await refetch();
+      const latest = res.data;
+      if (
+        latest &&
+        serverRevision !== null &&
+        (latest.revision ?? 0) > serverRevision &&
+        !hasUnsavedChanges &&
+        editorRef.current
+      ) {
+        await editorRef.current.replaceDocument(latest.document, { markDirty: false });
+        setTitle(latest.title);
+        syncServerRevision(latest.revision ?? 0, { forceReset: true, updatedAt: latest.updatedAt });
+      }
+    },
+  });
 
   useEffect(() => {
-    if (useRecovered) {
-      setTitle(recoveredDraft!.title);
+    if (!template || !isFetchedAfterMount || !draftChecked || initializedRef.current) return;
+    initializedRef.current = true;
+    syncServerRevision(template.revision ?? 0, { updatedAt: template.updatedAt });
+    if (recoveryDecision === 'restore' && recoveredDraft) {
+      setTitle(recoveredDraft.title);
+      markDirty();
       toast.info('Restored unsaved template changes from local recovery');
-    } else if (template) {
+    } else {
       setTitle(template.title);
+      if (recoveryDecision === 'conflict') {
+        clearEditorRecoveryDraft(recoveryKey);
+        toast.warning('Newer server version detected; kept latest saved template.');
+      }
     }
-  }, [template, useRecovered, recoveredDraft]);
+  }, [template, draftChecked, recoveryDecision, recoveredDraft, recoveryKey, syncServerRevision, markDirty]);
 
   const browsedAssets = useMemo(
     () => assetPages?.pages.flatMap((p) => p.items) ?? [],
@@ -148,6 +269,7 @@ export default function TemplateEditorPage({
 
   // Resolve assetId → original URL: explicitly-resolved document assets
   // plus everything browsed in the library panel.
+  const localAssetUrlsRef = useRef(new Map<string, string>());
   const assetMap = useMemo(() => {
     const map = new Map<string, string>();
     for (const asset of resolvedDocAssets ?? []) map.set(asset.id, asset.url);
@@ -157,97 +279,161 @@ export default function TemplateEditorPage({
   const assetMapRef = useRef(assetMap);
   assetMapRef.current = assetMap;
 
-  const resolveAsset = useCallback((id: string) => assetMapRef.current.get(id), []);
-
-  const persist = useCallback(
-    async (withThumbnail = false) => {
-      const editor = editorRef.current;
-      if (!editor) return;
-      const docSnapshot = editor.getDocument();
-      saveEditorRecoveryDraft(recoveryKey, {
-        title,
-        document: docSnapshot,
-        savedAt: Date.now(),
-      });
-
-      if (persistingRef.current) {
-        pendingThumbRef.current = Boolean(pendingThumbRef.current || withThumbnail);
-        return;
-      }
-
-      persistingRef.current = true;
-      if (retryTimer.current) {
-        clearTimeout(retryTimer.current);
-        retryTimer.current = null;
-      }
-
-      setSaveStatus('saving');
-      try {
-        await saveMutation.mutateAsync({
-          title: title || undefined,
-          document: docSnapshot,
-          ...(withThumbnail ? { thumbnail: editor.getThumbnail() } : {}),
-        });
-        clearEditorRecoveryDraft(recoveryKey);
-        setSaveStatus('saved');
-      } catch (err) {
-        setSaveStatus('error');
-        toast.error(apiErrorMessage(err));
-        const status = (err as { response?: { status?: number } })?.response?.status;
-        if ((!status || status >= 500) && !useAuthStore.getState().sessionExpired) {
-          retryTimer.current = setTimeout(() => void persist(withThumbnail), 5000);
-        }
-      } finally {
-        persistingRef.current = false;
-        const queued = pendingThumbRef.current;
-        pendingThumbRef.current = null;
-        if (queued !== null) {
-          void persist(queued);
-        }
-      }
-    },
-    [saveMutation, title, recoveryKey],
+  const fetchImageBlob = useMemo(
+    () => createAuthenticatedImageFetcher(api, API_BASE_URL),
+    [],
   );
 
-  const scheduleAutosave = useCallback(() => {
-    setSaveStatus('dirty');
-    const editor = editorRef.current;
-    if (editor) {
-      saveEditorRecoveryDraft(recoveryKey, {
-        title,
-        document: editor.getDocument(),
-        savedAt: Date.now(),
+  const resolveAsset = useCallback((id: string) => {
+    const raw = assetMapRef.current.get(id) ?? localAssetUrlsRef.current.get(id) ?? id;
+    return raw ? resolveGridFsAssetUrl(API_BASE_URL, raw) : undefined;
+  }, []);
+
+  const filteredLibraryAssets = useMemo(
+    () => browsedAssets.filter((a) => isImageAsset(a) || isIconAsset(a)),
+    [browsedAssets],
+  );
+
+  const assetBrowser = useMemo(
+    () => ({
+      assets: filteredLibraryAssets,
+      loading: assetsLoading,
+      onSearch: setAssetSearch,
+      onUpload: (files: File[]) => uploadMutation.mutate({ files }),
+      onUploadBackground: async (file: File) => {
+        const assets = await uploadMutation.mutateAsync({ files: [file] });
+        const first = assets[0]!;
+        localAssetUrlsRef.current.set(first.id, first.url);
+        return { id: first.id, url: first.url };
+      },
+      uploading: uploadMutation.isPending,
+      kind: assetKind,
+      onKindChange: setAssetKind,
+      sort: assetSort,
+      onSortChange: setAssetSort,
+      hasMore: hasNextPage,
+      loadingMore: isFetchingNextPage,
+      onLoadMore: () => void fetchNextPage(),
+    }),
+    [
+      filteredLibraryAssets,
+      assetsLoading,
+      uploadMutation,
+      assetKind,
+      assetSort,
+      hasNextPage,
+      isFetchingNextPage,
+      fetchNextPage,
+    ],
+  );
+
+  const handleTitleChange = useCallback(
+    (t: string) => {
+      setTitle(t);
+      titleRef.current = t;
+      markDirty();
+    },
+    [markDirty],
+  );
+
+  const handleDocumentChange = useCallback(
+    (seq?: number) => {
+      markDirty(seq);
+    },
+    [markDirty],
+  );
+
+  const handleEditorReady = useCallback((editor: RoohaeEditor) => {
+    editorRef.current = editor;
+  }, []);
+
+  const handleUploadGeneratedAsset = useCallback(
+    async (blob: Blob, fileName: string, purpose?: 'background-removal' | 'signature' | 'generated') => {
+      const asset = await uploadGeneratedMutation.mutateAsync({
+        blob,
+        fileName,
+        purpose,
+        templateId,
       });
-    }
-    if (saveTimer.current) clearTimeout(saveTimer.current);
-    saveTimer.current = setTimeout(() => void persist(), AUTOSAVE_INTERVAL_MS);
-  }, [persist, recoveryKey, title]);
+      localAssetUrlsRef.current.set(asset.id, asset.url);
+      return { id: asset.id, url: asset.url };
+    },
+    [uploadGeneratedMutation, templateId],
+  );
+
+  const handleRetrySave = useCallback(() => {
+    void retrySave();
+  }, [retrySave]);
 
   useEffect(() => {
-    const onOnline = () => {
-      if (saveStatus === 'error') void persist();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        void saveNow({ manual: true, withThumbnail: true });
+      }
     };
-    window.addEventListener('online', onOnline);
-    return () => {
-      window.removeEventListener('online', onOnline);
-      if (saveTimer.current) clearTimeout(saveTimer.current);
-      if (retryTimer.current) clearTimeout(retryTimer.current);
-    };
-  }, [persist, saveStatus]);
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [saveNow]);
 
   async function publish() {
-    await persist(true);
+    const ok = await saveNow({ manual: true, withThumbnail: true });
+    if (!ok) return;
     statusMutation.mutate({
       id: templateId,
       status: template?.status === 'published' ? 'draft' : 'published',
     });
   }
 
+  async function handleBack() {
+    if (
+      hasUnsavedChanges ||
+      saveStatus === 'dirty' ||
+      saveStatus === 'saving' ||
+      saveStatus === 'error' ||
+      saveStatus === 'offline'
+    ) {
+      const ok = await saveNow({ manual: true, withThumbnail: true });
+      if (!ok) return;
+    }
+    router.push('/templates');
+  }
+
+  async function handleReloadLatest() {
+    setResolvingConflict(true);
+    try {
+      const res = await refetch();
+      const latest: Template | undefined = res.data;
+      if (!latest || !editorRef.current) return;
+      await editorRef.current.replaceDocument(latest.document, { markDirty: false });
+      setTitle(latest.title);
+      syncServerRevision(latest.revision ?? 0, { forceReset: true, updatedAt: latest.updatedAt });
+      toast.success('Loaded latest server version');
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    } finally {
+      setResolvingConflict(false);
+    }
+  }
+
+  async function handleOverwriteMine() {
+    setResolvingConflict(true);
+    try {
+      const res = await refetch();
+      const latestRev = res.data?.revision ?? conflict?.serverRevision ?? 0;
+      await resolveConflictOverwrite(latestRev);
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    } finally {
+      setResolvingConflict(false);
+    }
+  }
+
   async function openPreview() {
     const editor = editorRef.current;
     if (!editor) return;
     const document = editor.getDocument();
-    const exporter = new ExportService(resolveAsset);
+    const exporter = new ExportService(resolveAsset, fetchImageBlob);
     
     setPreviewUrls([]);
     setPreviewFlipped(false);
@@ -264,8 +450,9 @@ export default function TemplateEditorPage({
     if (!editor) return;
     setExporting(true);
     try {
-      await persist(true);
-      const exporter = new ExportService(resolveAsset);
+      const ok = await saveNow({ manual: true, withThumbnail: true });
+      if (!ok) return;
+      const exporter = new ExportService(resolveAsset, fetchImageBlob);
       await exporter.export(editor.getDocument(), {
         format,
         scale,
@@ -300,61 +487,36 @@ export default function TemplateEditorPage({
       mode="admin"
       document={activeDocument}
       title={title}
-      onTitleChange={(t) => {
-        setTitle(t);
-        scheduleAutosave();
-      }}
-      onBack={() => {
-        void persist(true);
-        router.push('/templates');
-      }}
+      onTitleChange={handleTitleChange}
+      onBack={() => void handleBack()}
       resolveAsset={resolveAsset}
-      uploadGeneratedAsset={async (blob, fileName, purpose) => {
-        const asset = await uploadGeneratedMutation.mutateAsync({
-          blob,
-          fileName,
-          purpose,
-          templateId,
-        });
-        assetMapRef.current.set(asset.id, asset.url);
-        return { id: asset.id, url: asset.url };
-      }}
-      onDocumentChange={scheduleAutosave}
-      onReady={(editor) => {
-        editorRef.current = editor;
-      }}
+      fetchImageBlob={fetchImageBlob}
+      uploadGeneratedAsset={handleUploadGeneratedAsset}
+      onDocumentChange={handleDocumentChange}
+      onReady={handleEditorReady}
       saveStatus={saveStatus}
-      sidebarSections={['text', 'shapes', 'images', 'tools', 'background', 'layers']}
-      assetBrowser={{
-        // MIME-based: only raster images and SVG icons are insertable —
-        // a PDF/MP3/MP4 can never appear in the editor's image grid.
-        assets: browsedAssets.filter((a) => isImageAsset(a) || isIconAsset(a)),
-        loading: assetsLoading,
-        onSearch: setAssetSearch,
-        onUpload: (files) => uploadMutation.mutate({ files }),
-        onUploadBackground: async (file) => {
-          const assets = await uploadMutation.mutateAsync({ files: [file] });
-          const first = assets[0]!;
-          // Update the local resolved assets map so the canvas can load it immediately
-          assetMapRef.current.set(first.id, first.url);
-          return { id: first.id, url: first.url };
-        },
-        uploading: uploadMutation.isPending,
-        kind: assetKind,
-        onKindChange: setAssetKind,
-        sort: assetSort,
-        onSortChange: setAssetSort,
-        hasMore: hasNextPage,
-        loadingMore: isFetchingNextPage,
-        onLoadMore: () => void fetchNextPage(),
-      }}
+      lastSavedAt={lastSavedAt}
+      saveError={lastError}
+      onRetrySave={handleRetrySave}
+      sidebarSections={SIDEBAR_SECTIONS}
+      assetBrowser={assetBrowser}
       fonts={fonts ?? []}
       onPreview={() => void openPreview()}
       topBarActions={
         <>
-          <Badge variant={template.status === 'published' ? 'success' : 'warning'} className="capitalize">
+          <Badge variant={template.status === 'published' ? 'success' : 'warning'} className="shrink-0 capitalize">
             {template.status}
           </Badge>
+          <Button
+            size="sm"
+            variant={hasUnsavedChanges || saveStatus === 'error' ? 'primary' : 'outline'}
+            loading={saveStatus === 'saving'}
+            className="shrink-0"
+            onClick={() => void saveNow({ manual: true, withThumbnail: true })}
+          >
+            <Save className="h-4 w-4" />
+            Save
+          </Button>
           {/**
            * BUTTON: Download (Dropdown)
            *
@@ -381,7 +543,7 @@ export default function TemplateEditorPage({
            */ }
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button size="sm" variant="outline" loading={exporting}>
+              <Button size="sm" variant="outline" loading={exporting} className="shrink-0">
                 <Download className="h-4 w-4" /> Download
               </Button>
             </DropdownMenuTrigger>
@@ -433,7 +595,12 @@ export default function TemplateEditorPage({
            * PURPOSE:
            * Toggles template between draft (admin only) and published (discoverable by users).
            */ }
-          <Button size="sm" loading={statusMutation.isPending} onClick={() => void publish()}>
+          <Button
+            size="sm"
+            loading={statusMutation.isPending}
+            className="shrink-0"
+            onClick={() => void publish()}
+          >
             <Globe2 className="h-4 w-4" />
             {template.status === 'published' ? 'Unpublish' : 'Publish'}
           </Button>
@@ -507,12 +674,19 @@ export default function TemplateEditorPage({
       apiClient={api}
       onRestored={(restoredUser, tokens) => {
         setSession(restoredUser as any, tokens);
-        void persist();
+        void retrySave();
       }}
       onDiscardAndLogin={() => {
         clear();
         router.replace('/login');
       }}
+    />
+
+    <SaveConflictDialog
+      conflict={conflict}
+      busy={resolvingConflict}
+      onReloadLatest={() => void handleReloadLatest()}
+      onOverwriteMine={() => void handleOverwriteMine()}
     />
     </>
   );

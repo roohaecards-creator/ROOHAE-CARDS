@@ -28,7 +28,9 @@ import {
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
+  GridFsThumbnail,
 } from '@roohae/ui';
+import { api, API_BASE_URL } from '@/lib/api';
 import {
   useDeleteTemplate,
   useDuplicateTemplate,
@@ -107,16 +109,15 @@ export function TemplateTableActions({ template }: { template: Template }) {
           }}
         >
           <div className="flex min-h-[50vh] items-center justify-center">
-            {template.thumbnailUrl ? (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img
-                src={template.thumbnailUrl}
-                alt={template.title}
-                className="max-h-[75vh] max-w-full rounded-sm bg-white object-contain shadow-2xl ring-1 ring-slate-900/5"
-              />
-            ) : (
-              <p className="text-slate-400">No preview available</p>
-            )}
+            <GridFsThumbnail
+              apiClient={api}
+              apiBaseUrl={API_BASE_URL}
+              thumbnailAssetId={template.thumbnailAssetId}
+              thumbnailUrl={template.thumbnailUrl}
+              alt={template.title}
+              className="max-h-[75vh] max-w-full rounded-sm bg-white object-contain shadow-2xl ring-1 ring-slate-900/5"
+              fallback={<p className="text-slate-400">No preview available</p>}
+            />
           </div>
         </DialogContent>
       </Dialog>

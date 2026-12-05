@@ -23,8 +23,10 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
+  GridFsThumbnail,
   Skeleton,
 } from '@roohae/ui';
+import { api, API_BASE_URL } from '@/lib/api';
 import { useDeleteProject, useProjects } from '@/lib/queries';
 
 export default function ProjectsPage() {
@@ -93,20 +95,19 @@ export default function ProjectsPage() {
               {/* Thumbnail */}
               <Link href={`/editor/${project.id}`} className="block">
                 <div className="relative aspect-[4/3] w-full overflow-hidden bg-[#F5EFE4] border-b border-[#EADFC8]">
-                  {project.thumbnailUrl ? (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img
-                      src={project.thumbnailUrl}
-                      alt={project.title}
-                      className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                      loading="lazy"
-                      decoding="async"
-                    />
-                  ) : (
-                    <div className="flex h-full items-center justify-center">
-                      <FolderHeart className="h-10 w-10 text-[#C5A572]/40" />
-                    </div>
-                  )}
+                  <GridFsThumbnail
+                    apiClient={api}
+                    apiBaseUrl={API_BASE_URL}
+                    thumbnailAssetId={project.thumbnailAssetId}
+                    thumbnailUrl={project.thumbnailUrl}
+                    alt={project.title}
+                    className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                    fallback={
+                      <div className="flex h-full items-center justify-center">
+                        <FolderHeart className="h-10 w-10 text-[#C5A572]/40" />
+                      </div>
+                    }
+                  />
 
                   {/* Hover overlay */}
                   <div className="absolute inset-0 flex items-end bg-gradient-to-t from-[#1F1F1F]/60 via-transparent to-transparent p-4 opacity-0 transition-opacity duration-300 group-hover:opacity-100">

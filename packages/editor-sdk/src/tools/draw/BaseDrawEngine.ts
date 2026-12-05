@@ -91,7 +91,7 @@ export abstract class BaseDrawEngine extends BaseDrawTool {
     const pathOpts = this.getInitialPathOptions();
     // Initialize initial path with a tiny 0.1px line at current cursor location
     const initialPathArray = [['M', pt.x, pt.y], ['L', pt.x + 0.1, pt.y + 0.1]];
-    this.activePath = new Path(initialPathArray as any, pathOpts);
+    this.activePath = new Path(initialPathArray as any, { ...pathOpts, _roohTransient: true });
     this.canvas.add(this.activePath);
     this.canvas.requestRenderAll();
   }
@@ -117,7 +117,7 @@ export abstract class BaseDrawEngine extends BaseDrawTool {
 
           // Re-instantiate Path to recalculate left, top, pathOffset accurately from pathArray
           this.canvas.remove(this.activePath);
-          this.activePath = new Path(pathArray as any, pathOpts);
+          this.activePath = new Path(pathArray as any, { ...pathOpts, _roohTransient: true });
           this.applyStrokeStyle(this.activePath, pressure);
           this.canvas.add(this.activePath);
           this.canvas.requestRenderAll();
@@ -137,6 +137,7 @@ export abstract class BaseDrawEngine extends BaseDrawTool {
 
     if (path) {
       try {
+        delete (path as any)._roohTransient;
         path.set({
           selectable: false,
           evented: false,
@@ -146,6 +147,7 @@ export abstract class BaseDrawEngine extends BaseDrawTool {
         path.setCoords();
         this.formatPath(path);
         this.canvas.discardActiveObject();
+        this.canvas.requestRenderAll();
         this.editor.commit();
       } catch {
         // Ignore errors during finalization

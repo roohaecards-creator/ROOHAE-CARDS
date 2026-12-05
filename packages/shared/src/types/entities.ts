@@ -108,6 +108,8 @@ export interface Template extends BaseEntity {
   document: DesignDocument;
   thumbnailAssetId?: string;
   thumbnailUrl?: string;
+  /** Revision of the saved document that the current thumbnail represents. */
+  thumbnailRevision?: number;
   /** Asset ids referenced by the document — used for integrity checks and prefetching. */
   assetIds: string[];
   fontFamilies: string[];
@@ -115,6 +117,8 @@ export interface Template extends BaseEntity {
   createdBy: string;
   publishedAt?: string;
   usageCount: number;
+  /** Optimistic concurrency revision incremented on every persisted save. */
+  revision: number;
 }
 
 export interface Project extends BaseEntity {
@@ -128,7 +132,11 @@ export interface Project extends BaseEntity {
   document: DesignDocument;
   thumbnailAssetId?: string;
   thumbnailUrl?: string;
+  /** Revision of the saved document that the current thumbnail represents. */
+  thumbnailRevision?: number;
   lastEditedAt: string;
+  /** Optimistic concurrency revision incremented on every persisted save. */
+  revision: number;
 }
 
 export interface ActivityLog extends BaseEntity {

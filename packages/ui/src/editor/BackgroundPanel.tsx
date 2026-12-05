@@ -34,11 +34,10 @@ const PRESET_COLORS = [
 export function BackgroundPanel({ editor, onUpload, uploading }: BackgroundPanelProps) {
   const [mode, setMode] = useState<'color' | 'image'>('color');
   const fileInputRef = useRef<HTMLInputElement>(null);
-  
-  const activeIndex = editor.getPages().findIndex(p => p.active);
-  const page = editor.getDocument().pages[activeIndex === -1 ? 0 : activeIndex]!;
-  const hasImage = !!page.backgroundAssetId;
-  const settings = page.backgroundImageSettings ?? { fit: 'fill', opacity: 100, blur: 0 };
+
+  const pageMeta = editor.getActivePageMeta();
+  const hasImage = !!pageMeta.backgroundAssetId;
+  const settings = pageMeta.backgroundImageSettings ?? { fit: 'fill', opacity: 100, blur: 0 };
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];

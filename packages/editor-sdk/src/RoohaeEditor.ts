@@ -49,6 +49,7 @@ import { StickyEngine, StickyOptions } from './tools/sticky/StickyEngine';
 import { WordArtEngine, WordArtOptions } from './tools/wordart/WordArtEngine';
 import { QRCodeEngine, QRCodeOptions } from './tools/qrcode/QRCodeEngine';
 import { ObjectFactory } from './ObjectFactory';
+import { loadDecodedImage, preloadFabricJSONImages } from './imageCache';
 import {
   newObjectId,
   pageToFabricJSON,
@@ -101,6 +102,7 @@ export class RoohaeEditor {
   public readonly toolManager: ToolManager;
   private readonly mode: EditorOptions['mode'];
   private readonly resolveAsset: EditorOptions['resolveAsset'];
+  private readonly fetchImageBlob?: EditorOptions['fetchImageBlob'];
   private readonly uploadGeneratedAsset?: EditorOptions['uploadGeneratedAsset'];
 
   private doc: DesignDocument;
@@ -108,22 +110,32 @@ export class RoohaeEditor {
   private zoom = 1;
   private loading = false;
   private disposed = false;
+  private isTransforming = false;
+  private transformStartedAt = 0;
+  private mutationSeq = 0;
   private clipboard: FabricObject | null = null;
+  private pointerSafetyCleanup?: () => void;
 
   constructor(canvasEl: HTMLCanvasElement, options: EditorOptions) {
     this.mode = options.mode;
     this.resolveAsset = options.resolveAsset;
+    this.fetchImageBlob = options.fetchImageBlob;
     this.uploadGeneratedAsset = options.uploadGeneratedAsset;
     this.doc = structuredClone(options.document);
 
     this.canvas = new Canvas(canvasEl, {
       preserveObjectStacking: true,
       controlsAboveOverlay: true,
+      enablePointerEvents: true,
+      renderOnAddRemove: false,
       selectionColor: 'rgba(139, 92, 246, 0.1)',
       selectionBorderColor: '#8B5CF6',
       selectionLineWidth: 1,
       stopContextMenu: false,
     });
+    if (this.canvas.upperCanvasEl) {
+      this.canvas.upperCanvasEl.style.touchAction = 'none';
+    }
     this.canvas.setDimensions({ width: this.doc.width, height: this.doc.height });
     this.toolManager = new ToolManager({ canvas: this.canvas, editor: this });
     this.toolManager.registerTool(new PencilEngine({ canvas: this.canvas, editor: this }));
@@ -136,14 +148,61 @@ export class RoohaeEditor {
     this.toolManager.registerTool(new EraserEngine({ canvas: this.canvas, editor: this }));
     this.toolManager.registerTool(new SignatureEngine({ canvas: this.canvas, editor: this }));
     this.bindCanvasEvents();
+    this.bindPointerSafety();
   }
 
   async init(): Promise<void> {
-    await this.loadPage(0);
+    await this.loadPage(0, false);
+  }
+
+  /** Monotonically increasing counter incremented on every genuine document mutation. */
+  getMutationSeq(): number {
+    return this.mutationSeq;
+  }
+
+  /** Replace the active document in-place (e.g. after resolving a conflict or loading a draft). */
+  async replaceDocument(nextDoc: DesignDocument, options: { markDirty?: boolean } = {}): Promise<void> {
+    if (this.disposed) return;
+    this.ifClearCommitTimer();
+    this.doc = structuredClone(nextDoc);
+    this.zoom = 1;
+    const targetPage = Math.min(this.activePageIndex, Math.max(0, this.doc.pages.length - 1));
+    await this.loadPage(targetPage, options.markDirty ?? false);
+  }
+
+  private ifClearCommitTimer(): void {
+    if (this.commitTimer) {
+      clearTimeout(this.commitTimer);
+      this.commitTimer = undefined;
+    }
   }
 
   get isDisposed(): boolean {
     return this.disposed;
+  }
+
+  /** True while user is actively dragging, scaling, or rotating on the canvas (with 10s safety cap). */
+  isActivelyTransforming(): boolean {
+    if (this.isTransforming && Date.now() - this.transformStartedAt > 10_000) {
+      this.isTransforming = false;
+    }
+    return this.isTransforming;
+  }
+
+  /** Recompute Fabric's cached DOM bounding offset after stage resize or scroll layout change. */
+  syncCanvasOffset(): void {
+    if (this.disposed) return;
+    this.canvas.calcOffset();
+  }
+
+  /** Read lightweight metadata of active page without cloning the whole document. */
+  getActivePageMeta(): Pick<DesignPage, 'background' | 'backgroundAssetId' | 'backgroundImageSettings'> {
+    const page = this.activePage();
+    return {
+      background: String(this.canvas.backgroundColor ?? page.background ?? '#ffffff'),
+      backgroundAssetId: page.backgroundAssetId,
+      backgroundImageSettings: page.backgroundImageSettings,
+    };
   }
 
   get document(): DesignDocument {
@@ -161,7 +220,10 @@ export class RoohaeEditor {
   async destroyAsync(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.isTransforming = false;
     if (this.commitTimer) clearTimeout(this.commitTimer);
+    this.pointerSafetyCleanup?.();
+    this.pointerSafetyCleanup = undefined;
     this.emitter.removeAll();
     try {
       await this.canvas.dispose();
@@ -239,21 +301,69 @@ export class RoohaeEditor {
     }
 
     const img = active as FabricImage & Rooh;
-    const el = img.getElement() as HTMLImageElement | HTMLCanvasElement;
+    let el = img.getElement() as HTMLImageElement | HTMLCanvasElement | undefined;
 
-    // Render image to an offscreen canvas at natural resolution
-    const offscreen = document.createElement('canvas');
-    const natW = ('naturalWidth' in el ? el.naturalWidth : el.width) || img.width;
-    const natH = ('naturalHeight' in el ? el.naturalHeight : el.height) || img.height;
-    offscreen.width = natW;
-    offscreen.height = natH;
-    const ctx = offscreen.getContext('2d')!;
-    ctx.drawImage(el, 0, 0, natW, natH);
+    // Ensure the source element is decoded and untainted; if missing/broken/tainted,
+    // re-fetch via the authenticated GridFS loader using the image's assetId.
+    const reloadSourceElement = async (): Promise<HTMLImageElement> => {
+      const assetRef = (img as { assetId?: string }).assetId || img.getSrc?.() || '';
+      const src = this.getAssetSourceUrl(assetRef);
+      if (!src) {
+        throw new Error('Original image asset could not be resolved from GridFS.');
+      }
+      return loadDecodedImage(src, 'anonymous', this.fetchImageBlob);
+    };
 
-    const imageData = ctx.getImageData(0, 0, natW, natH);
+    if (!el || ('naturalWidth' in el && el.naturalWidth === 0)) {
+      el = await reloadSourceElement();
+    }
+
+    const extractPixels = (sourceEl: HTMLImageElement | HTMLCanvasElement) => {
+      const offscreen = document.createElement('canvas');
+      const natW = ('naturalWidth' in sourceEl ? sourceEl.naturalWidth : sourceEl.width) || img.width;
+      const natH = ('naturalHeight' in sourceEl ? sourceEl.naturalHeight : sourceEl.height) || img.height;
+      if (!natW || !natH) {
+        throw new Error('Selected image has invalid dimensions and cannot be processed.');
+      }
+      offscreen.width = natW;
+      offscreen.height = natH;
+      const ctx = offscreen.getContext('2d');
+      if (!ctx) {
+        throw new Error('Browser 2D canvas context is unavailable.');
+      }
+      ctx.drawImage(sourceEl, 0, 0, natW, natH);
+      const imageData = ctx.getImageData(0, 0, natW, natH);
+      return { offscreen, ctx, imageData, natW, natH };
+    };
+
+    let offscreen: HTMLCanvasElement;
+    let ctx: CanvasRenderingContext2D;
+    let imageData: ImageData;
+    let w: number;
+    let h: number;
+
+    try {
+      const res = extractPixels(el);
+      offscreen = res.offscreen;
+      ctx = res.ctx;
+      imageData = res.imageData;
+      w = res.natW;
+      h = res.natH;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'SecurityError') {
+        const freshEl = await reloadSourceElement();
+        const res = extractPixels(freshEl);
+        offscreen = res.offscreen;
+        ctx = res.ctx;
+        imageData = res.imageData;
+        w = res.natW;
+        h = res.natH;
+      } else {
+        throw err;
+      }
+    }
+
     const { data } = imageData;
-    const w = natW;
-    const h = natH;
 
     // --- Step 1: Sample border pixels to find dominant background colour ---
     const borderPixels: Array<[number, number, number]> = [];
@@ -319,7 +429,13 @@ export class RoohaeEditor {
         ? (img as any).name.trim().replace(/[^\w-]+/g, '-').toLowerCase()
         : 'image';
     const uploaded = await this.uploadGeneratedAsset(blob, `${baseName}-nobg.png`, 'background-removal');
-    const newImg = await FabricImage.fromURL(uploaded.url, { crossOrigin: 'anonymous' });
+    const verifiedUrl = this.resolveAsset(uploaded.id) ?? uploaded.url;
+    const decodedEl = await loadDecodedImage(verifiedUrl, 'anonymous', this.fetchImageBlob);
+    if (this.disposed) return;
+
+    const newImg = new FabricImage(decodedEl, {
+      ...(decodedEl.crossOrigin ? { crossOrigin: decodedEl.crossOrigin as 'anonymous' } : {}),
+    });
 
     // Preserve position, size, rotation, origin, and custom properties of the original image
     const origProps = {
@@ -386,29 +502,112 @@ export class RoohaeEditor {
     this.canvas.add(obj);
     this.canvas.centerObject(obj);
     this.canvas.setActiveObject(obj);
+    this.canvas.requestRenderAll();
     this.commit();
   }
 
   // ------------------------------------------------------------------ events
 
+  private bindPointerSafety(): void {
+    const upper = this.canvas.upperCanvasEl;
+    if (!upper || typeof window === 'undefined') return;
+
+    let capturedPointerId: number | null = null;
+
+    const releaseCapture = () => {
+      if (capturedPointerId === null) return;
+      try {
+        if (upper.hasPointerCapture?.(capturedPointerId)) {
+          upper.releasePointerCapture(capturedPointerId);
+        }
+      } catch {
+        // Ignore if element detached or capture already released.
+      }
+      capturedPointerId = null;
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.button !== 0) return;
+      // Ensure cached offset is fresh before initiating drag/transform.
+      this.canvas.calcOffset();
+      const active = this.canvas.getActiveObject();
+      if (active instanceof Textbox && active.isEditing) return;
+      try {
+        upper.setPointerCapture?.(e.pointerId);
+        capturedPointerId = e.pointerId;
+      } catch {
+        // Unsupported synthetic pointer events — safe to ignore.
+      }
+    };
+
+    const onPointerDone = () => {
+      releaseCapture();
+      this.isTransforming = false;
+    };
+
+    const onWindowBlur = () => {
+      releaseCapture();
+      if (this.isTransforming) {
+        this.isTransforming = false;
+      }
+    };
+
+    upper.addEventListener('pointerdown', onPointerDown);
+    upper.addEventListener('pointerup', onPointerDone);
+    upper.addEventListener('pointercancel', onPointerDone);
+    upper.addEventListener('lostpointercapture', onPointerDone);
+    window.addEventListener('blur', onWindowBlur);
+
+    this.pointerSafetyCleanup = () => {
+      releaseCapture();
+      upper.removeEventListener('pointerdown', onPointerDown);
+      upper.removeEventListener('pointerup', onPointerDone);
+      upper.removeEventListener('pointercancel', onPointerDone);
+      upper.removeEventListener('lostpointercapture', onPointerDone);
+      window.removeEventListener('blur', onWindowBlur);
+    };
+  }
+
   private bindCanvasEvents(): void {
-    const commitEvents = ['object:modified', 'text:changed'] as const;
-    for (const evt of commitEvents) {
-      this.canvas.on(evt, () => {
-        if (!this.loading) this.commit();
-      });
-    }
-    this.canvas.on('object:added', () => {
+    const startTransform = () => {
+      this.isTransforming = true;
+      this.transformStartedAt = Date.now();
+    };
+    this.canvas.on('object:moving', startTransform);
+    this.canvas.on('object:scaling', startTransform);
+    this.canvas.on('object:rotating', startTransform);
+    this.canvas.on('mouse:up', () => {
+      this.isTransforming = false;
+    });
+
+    this.canvas.on('object:modified', () => {
+      this.isTransforming = false;
       if (!this.loading) this.commit();
     });
-    this.canvas.on('object:removed', () => {
+    this.canvas.on('text:changed', () => {
       if (!this.loading) this.commit();
+    });
+    this.canvas.on('text:editing:exited', () => {
+      if (!this.loading) this.commit();
+    });
+    this.canvas.on('object:added', (e) => {
+      if (this.loading || (e.target as { _roohTransient?: boolean } | undefined)?._roohTransient) {
+        return;
+      }
+      this.commit();
+    });
+    this.canvas.on('object:removed', (e) => {
+      if (this.loading || (e.target as { _roohTransient?: boolean } | undefined)?._roohTransient) {
+        return;
+      }
+      this.commit();
     });
 
     const emitSelection = () => this.emitter.emit('selection:change', this.getSelection());
     this.canvas.on('selection:created', emitSelection);
     this.canvas.on('selection:updated', emitSelection);
     this.canvas.on('selection:cleared', () => {
+      this.isTransforming = false;
       emitSelection();
     });
 
@@ -416,38 +615,59 @@ export class RoohaeEditor {
   }
 
   /** Sync canvas → document, push history, notify listeners. */
-  public commit(): void {
-    if (this.commitTimer) {
-      clearTimeout(this.commitTimer);
-      this.commitTimer = undefined;
-    }
+  public commit(emitMutation = true): void {
+    this.ifClearCommitTimer();
     this.syncActivePage();
     this.history.push(this.activePage());
-    this.emitChange();
+    this.emitChange(emitMutation);
+  }
+
+  /** Flush any pending debounced history commit and sync canvas state before saving. */
+  public flushPendingCommit(): void {
+    if (!this.commitTimer) {
+      this.syncActivePage();
+      return;
+    }
+    this.ifClearCommitTimer();
+    this.syncActivePage();
+    this.history.push(this.activePage());
+    this.emitUIState();
   }
 
   private commitTimer: ReturnType<typeof setTimeout> | undefined;
 
   /**
    * Debounced commit for high-frequency edits (typing, slider drags). The
-   * canvas renders immediately; page serialization + history recording batch
-   * into one commit, so undo captures the burst and typing stays smooth.
+   * canvas renders immediately and immediately marks the document dirty for autosave,
+   * while page serialization + history recording batch into one undo entry.
    */
   private commitSoon(delay = 250): void {
+    this.notifyDocumentMutated();
     if (this.commitTimer) clearTimeout(this.commitTimer);
     this.commitTimer = setTimeout(() => {
       this.commitTimer = undefined;
-      if (!this.disposed) this.commit();
+      if (!this.disposed) this.commit(false);
     }, delay);
   }
 
-  private emitChange(): void {
-    this.emitter.emit('document:change', undefined);
+  private notifyDocumentMutated(): void {
+    this.mutationSeq += 1;
+    this.emitter.emit('document:change', this.mutationSeq);
+  }
+
+  private emitUIState(): void {
     this.emitter.emit('layers:change', this.getLayers());
     this.emitter.emit('history:change', {
       canUndo: this.history.canUndo,
       canRedo: this.history.canRedo,
     });
+  }
+
+  private emitChange(markDirty = true): void {
+    if (markDirty) {
+      this.notifyDocumentMutated();
+    }
+    this.emitUIState();
   }
 
   // -------------------------------------------------------------- pages
@@ -458,11 +678,14 @@ export class RoohaeEditor {
 
   private syncActivePage(): void {
     const page = this.activePage();
-    page.objects = this.canvas.getObjects().map((o) => toDesignObject(o));
+    page.objects = this.canvas
+      .getObjects()
+      .filter((o) => !(o as { _roohTransient?: boolean })._roohTransient)
+      .map((o) => toDesignObject(o));
     page.background = String(this.canvas.backgroundColor ?? '#ffffff');
   }
 
-  private async loadPage(index: number): Promise<void> {
+  private async loadPage(index: number, markDirty = false): Promise<void> {
     if (this.disposed) return;
     this.loading = true;
     this.emitter.emit('loading:change', true);
@@ -496,7 +719,8 @@ export class RoohaeEditor {
           }
         });
       }
-      await this.canvas.loadFromJSON(json);
+      const preparedJson = await preloadFabricJSONImages(json, this.fetchImageBlob);
+      await this.canvas.loadFromJSON(preparedJson);
       // The editor may have been destroyed while assets were loading
       // (StrictMode remount, route change) — bail before touching the canvas.
       if (this.disposed) return;
@@ -515,7 +739,7 @@ export class RoohaeEditor {
     }
     this.emitter.emit('pages:change', this.getPages());
     this.emitter.emit('selection:change', this.getSelection());
-    this.emitChange();
+    this.emitChange(markDirty);
   }
 
   /** Enforce lock/hide/editable rules on a live object. */
@@ -580,7 +804,7 @@ export class RoohaeEditor {
 
   async setActivePage(index: number): Promise<void> {
     if (index === this.activePageIndex || index < 0 || index >= this.doc.pages.length) return;
-    this.syncActivePage();
+    this.flushPendingCommit();
     this.canvas.discardActiveObject();
     await this.loadPage(index);
   }
@@ -597,7 +821,7 @@ export class RoohaeEditor {
 
   async addPage(): Promise<void> {
     if (this.mode === 'user') return;
-    this.syncActivePage();
+    this.flushPendingCommit();
     this.doc.pages.push(
       {
         id: newObjectId(),
@@ -613,12 +837,12 @@ export class RoohaeEditor {
       }
     );
     this.reindexPageNames();
-    await this.loadPage(this.doc.pages.length - 2);
+    await this.loadPage(this.doc.pages.length - 2, true);
   }
 
   async duplicatePage(index: number): Promise<void> {
     if (this.mode === 'user') return;
-    this.syncActivePage();
+    this.flushPendingCommit();
     const frontSource = this.doc.pages[index];
     const backSource = this.doc.pages[index + 1];
     if (!frontSource || !backSource) return;
@@ -633,25 +857,26 @@ export class RoohaeEditor {
     
     this.doc.pages.splice(index + 2, 0, frontCopy, backCopy);
     this.reindexPageNames();
-    await this.loadPage(index + 2);
+    await this.loadPage(index + 2, true);
   }
 
   async deletePage(index: number): Promise<void> {
     if (this.mode === 'user') return;
     if (this.doc.pages.length <= 2) return;
+    this.flushPendingCommit();
     this.doc.pages.splice(index, 2);
     this.reindexPageNames();
-    await this.loadPage(Math.min(this.activePageIndex, this.doc.pages.length - 2));
+    await this.loadPage(Math.min(this.activePageIndex, this.doc.pages.length - 2), true);
   }
 
   async reorderPage(from: number, to: number): Promise<void> {
     if (this.mode === 'user') return;
     if (from === to || !this.doc.pages[from] || !this.doc.pages[from + 1] || to < 0 || to >= this.doc.pages.length) return;
-    this.syncActivePage();
+    this.flushPendingCommit();
     const movedPair = this.doc.pages.splice(from, 2);
     this.doc.pages.splice(to, 0, ...movedPair);
     this.reindexPageNames();
-    await this.loadPage(to);
+    await this.loadPage(to, true);
   }
 
   renamePage(index: number, name: string): void {
@@ -660,7 +885,7 @@ export class RoohaeEditor {
     if (!page) return;
     page.name = name;
     this.emitter.emit('pages:change', this.getPages());
-    this.emitter.emit('document:change', undefined);
+    this.notifyDocumentMutated();
   }
 
   setPageBackground(color: string): void {
@@ -721,8 +946,11 @@ export class RoohaeEditor {
       return;
     }
     try {
-      const img = await FabricImage.fromURL(url, { crossOrigin: 'anonymous' });
+      const el = await loadDecodedImage(url, 'anonymous', this.fetchImageBlob);
       if (this.disposed) return;
+      const img = new FabricImage(el, {
+        ...(el.crossOrigin ? { crossOrigin: el.crossOrigin as 'anonymous' } : {}),
+      });
       const settings = page.backgroundImageSettings ?? { fit: 'fill', opacity: 100, blur: 0 };
       
       img.set({ opacity: settings.opacity / 100 });
@@ -825,7 +1053,12 @@ export class RoohaeEditor {
     if (this.mode === 'user') return;
     const src = this.getAssetSourceUrl(assetId, url);
     if (!src) throw new Error(`Cannot resolve asset ${assetId}`);
-    const image = await this.factory.createImage(src, assetId, Math.round(this.doc.width * 0.8));
+    const image = await this.factory.createImage(
+      src,
+      assetId,
+      Math.round(this.doc.width * 0.8),
+      this.fetchImageBlob,
+    );
     if (options.assetType) {
       image.set('roohAssetType', options.assetType);
     }
@@ -894,7 +1127,12 @@ export class RoohaeEditor {
     const displayedHeight = image.getScaledHeight();
     const center = image.getCenterPoint();
 
-    await image.setSrc(src, { crossOrigin: 'anonymous' });
+    // Pre-decode replacement bitmap via authenticated GridFS loader before updating canvas frame.
+    const decoded = await loadDecodedImage(src, 'anonymous', this.fetchImageBlob);
+    await image.setSrc(
+      decoded.src,
+      decoded.crossOrigin ? { crossOrigin: decoded.crossOrigin as 'anonymous' } : undefined,
+    );
     if (this.disposed) return;
 
     const scaleX = displayedWidth / (image.width || 1);
@@ -1234,7 +1472,9 @@ export class RoohaeEditor {
     this.canvas.requestRenderAll();
     this.commitSoon();
     this.emitter.emit('selection:change', this.getSelection());
-    this.emitter.emit('document:change', undefined);
+    if (text !== undefined || props.name !== undefined) {
+      this.emitter.emit('layers:change', this.getLayers());
+    }
   }
 
   selectObject(id: string): void {
@@ -1263,6 +1503,7 @@ export class RoohaeEditor {
   getLayers(): LayerEntry[] {
     const selectedIds = new Set(this.getSelection().ids);
     return (this.canvas.getObjects() as Rooh[])
+      .filter((o) => !(o as { _roohTransient?: boolean })._roohTransient)
       .map((o, index) => {
         if (!o.id) {
           o.id = `obj-${Date.now()}-${index}-${Math.random().toString(36).substring(2, 7)}`;
@@ -1326,15 +1567,21 @@ export class RoohaeEditor {
     const active = this.canvas.getActiveObject();
     if (!(active instanceof ActiveSelection)) return;
     const objects = active.removeAll();
-    this.canvas.discardActiveObject();
-    for (const obj of objects) this.canvas.remove(obj);
-    const group = new Group(objects) as Rooh;
-    group.id = newObjectId();
-    group.name = 'Group';
-    group.roohEditable = objects.every((o) => (o as Rooh).roohEditable);
-    this.canvas.add(group);
-    this.canvas.setActiveObject(group);
-    this.canvas.requestRenderAll();
+    this.loading = true;
+    try {
+      this.canvas.discardActiveObject();
+      for (const obj of objects) this.canvas.remove(obj);
+      const group = new Group(objects) as Rooh;
+      group.id = newObjectId();
+      group.name = 'Group';
+      group.roohEditable = objects.every((o) => (o as Rooh).roohEditable);
+      this.canvas.add(group);
+      this.canvas.setActiveObject(group);
+      this.canvas.requestRenderAll();
+    } finally {
+      this.loading = false;
+    }
+    this.commit();
   }
 
   ungroup(): void {
@@ -1342,14 +1589,20 @@ export class RoohaeEditor {
     const active = this.canvas.getActiveObject();
     if (!(active instanceof Group) || active instanceof ActiveSelection) return;
     const objects = active.removeAll() as Rooh[];
-    this.canvas.remove(active);
-    for (const obj of objects) {
-      obj.id ||= newObjectId();
-      this.canvas.add(obj);
+    this.loading = true;
+    try {
+      this.canvas.remove(active);
+      for (const obj of objects) {
+        obj.id ||= newObjectId();
+        this.canvas.add(obj);
+      }
+      const selection = new ActiveSelection(objects, { canvas: this.canvas });
+      this.canvas.setActiveObject(selection);
+      this.canvas.requestRenderAll();
+    } finally {
+      this.loading = false;
     }
-    const selection = new ActiveSelection(objects, { canvas: this.canvas });
-    this.canvas.setActiveObject(selection);
-    this.canvas.requestRenderAll();
+    this.commit();
   }
 
   align(position: 'left' | 'center-h' | 'right' | 'top' | 'center-v' | 'bottom'): void {
@@ -1397,6 +1650,7 @@ export class RoohaeEditor {
       height: this.doc.height * this.zoom,
     });
     this.canvas.setZoom(this.zoom);
+    this.canvas.calcOffset();
     this.canvas.requestRenderAll();
     this.emitter.emit('zoom:change', this.zoom);
   }
@@ -1436,7 +1690,8 @@ export class RoohaeEditor {
     try {
       this.doc.pages[this.activePageIndex] = page;
       const json = pageToFabricJSON(page, this.resolveAsset);
-      await this.canvas.loadFromJSON(json);
+      const preparedJson = await preloadFabricJSONImages(json, this.fetchImageBlob);
+      await this.canvas.loadFromJSON(preparedJson);
       if (this.disposed) return;
       for (const obj of this.canvas.getObjects()) this.applyInteractivity(obj as Rooh);
       await this.applyBackgroundToCanvas(page);
@@ -1459,10 +1714,8 @@ export class RoohaeEditor {
     return structuredClone(this.doc);
   }
 
-  /** Small JPEG of the active page for template/project thumbnails. */
+  /** Small JPEG of the active page without disrupting active selection/drag state. */
   getThumbnail(maxWidth = 640): string {
-    this.canvas.discardActiveObject();
-    this.canvas.requestRenderAll();
     const multiplier = maxWidth / (this.doc.width * this.zoom);
     return this.canvas.toDataURL({ format: 'jpeg', quality: 0.8, multiplier });
   }

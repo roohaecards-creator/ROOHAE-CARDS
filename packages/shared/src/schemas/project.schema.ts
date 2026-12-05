@@ -32,12 +32,24 @@ export const createProjectSchema = z.object({
 
 // VALIDATION SCHEMA: UPDATE PROJECT
 // Validates updates and autosaves to an existing project on PATCH /api/projects/:id.
-export const updateProjectSchema = z.object({
-  title: z.string().min(1).max(120).optional(),
-  document: designDocumentSchema.optional(),
-  thumbnail: z.string().optional(),
+export const updateProjectSchema = z
+  .object({
+    title: z.string().min(1).max(120).optional(),
+    document: designDocumentSchema.optional(),
+    thumbnail: z.string().optional(),
+    /** Expected server revision for optimistic concurrency checks. */
+    expectedRevision: z.number().int().min(0).optional(),
+  })
+  .refine((val) => !(val.thumbnail !== undefined && val.document === undefined), {
+    message: 'Thumbnail updates must include the corresponding design document.',
+  });
+
+export const syncProjectThumbnailSchema = z.object({
+  revision: z.number().int().min(0),
+  thumbnail: z.string().min(1),
 });
 
 export type CreateProjectInput = z.infer<typeof createProjectSchema>;
 export type UpdateProjectInput = z.infer<typeof updateProjectSchema>;
+export type SyncProjectThumbnailInput = z.infer<typeof syncProjectThumbnailSchema>;
 

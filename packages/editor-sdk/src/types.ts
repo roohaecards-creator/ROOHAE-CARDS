@@ -147,8 +147,8 @@ export interface PageEntry {
 }
 
 export interface EditorEvents {
-  /** Fired after any change that dirties the document (for autosave). */
-  'document:change': void;
+  /** Fired after any change that dirties the document (carries monotonic mutation sequence). */
+  'document:change': number;
   'selection:change': SelectionState;
   'layers:change': LayerEntry[];
   'pages:change': PageEntry[];
@@ -165,6 +165,8 @@ export interface EditorOptions {
   document: DesignDocument;
   /** Resolve an assetId to a loadable URL (always the ORIGINAL asset). */
   resolveAsset: (assetId: string) => string | undefined;
+  /** Authenticated binary fetcher (Bearer auth + token refresh -> Blob) for GridFS assets. */
+  fetchImageBlob?: (url: string) => Promise<Blob>;
   /** Upload generated canvas assets (bg-removed PNGs, signatures) to backend GridFS storage. */
   uploadGeneratedAsset?: (
     blob: Blob,

@@ -12,7 +12,7 @@
  * - packages/editor-sdk/src/RoohaeEditor.ts (executes manipulation actions on active canvas selection)
  */
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { memo, useEffect, useRef, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   Copy,
@@ -55,7 +55,7 @@ export interface ContextMenuProps {
 // CONTEXT MENU COMPONENT:
 // Rendered on canvas right-click for immediate layer manipulation actions.
 
-export function ContextMenu({ x, y, isOpen, onClose, editor, selection }: ContextMenuProps) {
+export const ContextMenu = memo(function ContextMenu({ x, y, isOpen, onClose, editor, selection }: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const [activeSubmenu, setActiveSubmenu] = useState<string | null>(null);
 
@@ -180,7 +180,7 @@ export function ContextMenu({ x, y, isOpen, onClose, editor, selection }: Contex
       )}
     </AnimatePresence>
   );
-}
+});
 
 function MenuButton({ 
   icon, 

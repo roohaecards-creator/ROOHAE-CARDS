@@ -14,7 +14,7 @@
  */
 
 import { Eye, EyeOff, Image as ImageIcon, Lock, LockOpen, Shapes, Type } from 'lucide-react';
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import type { LayerEntry, RoohaeEditor } from '@roohae/editor-sdk';
 import { cn } from '../lib/cn';
 import { EmptyState } from '../components/basics';
@@ -27,7 +27,7 @@ function layerIcon(type: string) {
 
 // LAYERS PANEL:
 // Renders layer list with selection, renaming, hide/show, and lock/unlock controls.
-export function LayersPanel({
+export const LayersPanel = memo(function LayersPanel({
   editor,
   layers,
 }: {
@@ -110,4 +110,4 @@ export function LayersPanel({
       ))}
     </ul>
   );
-}
+});

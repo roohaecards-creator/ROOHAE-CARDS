@@ -98,6 +98,7 @@ export class EraserEngine extends BaseDrawTool {
         hasControls: false,
         hasBorders: false,
       });
+      (this.eraserCircle as any)._roohTransient = true;
       this.canvas.add(this.eraserCircle);
     } else {
       this.eraserCircle.set({

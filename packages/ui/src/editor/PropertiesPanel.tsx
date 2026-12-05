@@ -26,7 +26,7 @@ import {
   Underline,
   Scissors,
 } from 'lucide-react';
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import type { Font } from '@roohae/shared';
 import type { ObjectSnapshot, RoohaeEditor, SelectionState } from '@roohae/editor-sdk';
 import { cn } from '../lib/cn';
@@ -131,7 +131,7 @@ function ToggleButton({
  * - Radix UI primitives & Lucide icons
  */
 
-export function PropertiesPanel({
+export const PropertiesPanel = memo(function PropertiesPanel({
   editor,
   selection,
   fonts,
@@ -169,7 +169,19 @@ export function PropertiesPanel({
   };
 
   if (!editor || selection.count === 0) {
-    return null;
+    return (
+      <aside className="flex h-full w-72 shrink-0 flex-col border-l border-[#E7DDD6] bg-[#FFFDF9]">
+        <div className="border-b border-[#E7DDD6] px-5 py-5">
+          <p className="text-[13px] font-medium tracking-wide text-[#6B6B6B]">Properties</p>
+        </div>
+        <div className="flex flex-1 flex-col items-center justify-center p-6 text-center">
+          <p className="text-[13px] font-medium text-[#1F1F1F]">No element selected</p>
+          <p className="mt-1 text-[11px] leading-relaxed text-[#6B6B6B]">
+            Click any element on the canvas to edit its text, colors, borders, or alignment.
+          </p>
+        </div>
+      </aside>
+    );
   }
 
   const isMulti = selection.count > 1;
@@ -395,8 +407,16 @@ export function PropertiesPanel({
             </div>
 
             {bgError && (
-              <div className="rounded-xl bg-red-50/80 border border-red-200/60 p-3 text-[11px] text-red-600 font-medium">
-                {bgError}
+              <div className="rounded-xl bg-red-50/80 border border-red-200/60 p-3 text-[11px] text-red-600 font-medium space-y-2">
+                <p>{bgError}</p>
+                <button
+                  type="button"
+                  onClick={() => void handleRemoveBackground()}
+                  disabled={bgLoading}
+                  className="text-[11px] font-semibold text-red-700 underline underline-offset-2 hover:text-red-900"
+                >
+                  Retry
+                </button>
               </div>
             )}
 
@@ -946,7 +966,7 @@ export function PropertiesPanel({
       </div>
     </aside>
   );
-}
+});
 
 /**
  * Multi-select gallery picker: the admin curates which library images a

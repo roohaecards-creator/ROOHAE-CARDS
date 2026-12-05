@@ -111,6 +111,8 @@ export function useDeleteCategory() {
 export function useTemplates(filters: { status?: string; categoryId?: string; search?: string }) {
   return useQuery({
     queryKey: ['templates', filters],
+    staleTime: 0,
+    refetchOnMount: 'always',
     queryFn: async () => {
       const res = await api.get<Envelope<Template[]>>('/templates', {
         params: { limit: 50, ...filters, search: filters.search || undefined },
@@ -124,7 +126,8 @@ export function useTemplate(id: string | undefined) {
   return useQuery({
     queryKey: ['templates', 'detail', id],
     enabled: Boolean(id),
-    staleTime: 2 * 60_000, // template data stale after 2 min
+    staleTime: 0,
+    refetchOnMount: 'always',
     queryFn: async () => (await api.get<Envelope<Template>>(`/templates/${id}`)).data.data,
   });
 }
@@ -147,8 +150,24 @@ export function useSaveTemplate(id: string | undefined) {
       title?: string;
       document?: DesignDocument;
       thumbnail?: string;
+      expectedRevision?: number;
     }) => (await api.patch<Envelope<Template>>(`/templates/${id}`, input)).data.data,
-    onSuccess: () => void qc.invalidateQueries({ queryKey: ['templates'], exact: false }),
+    onSuccess: (updated) => {
+      qc.setQueryData(['templates', 'detail', updated.id], updated);
+      void qc.invalidateQueries({ queryKey: ['templates'], exact: false, refetchType: 'all' });
+    },
+  });
+}
+
+export function useSyncTemplateThumbnail(id: string | undefined) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (input: { revision: number; thumbnail: string }) =>
+      (await api.patch<Envelope<Template>>(`/templates/${id}/thumbnail`, input)).data.data,
+    onSuccess: (updated) => {
+      qc.setQueryData(['templates', 'detail', updated.id], updated);
+      void qc.invalidateQueries({ queryKey: ['templates'], exact: false, refetchType: 'all' });
+    },
   });
 }
 
@@ -159,7 +178,8 @@ export function useSetTemplateStatus() {
       (await api.patch<Envelope<Template>>(`/templates/${id}/status`, { status })).data.data,
     onSuccess: (t) => {
       toast.success(t.status === 'published' ? 'Template published 🎉' : `Template ${t.status}`);
-      void qc.invalidateQueries({ queryKey: ['templates'] });
+      qc.setQueryData(['templates', 'detail', t.id], t);
+      void qc.invalidateQueries({ queryKey: ['templates'], exact: false, refetchType: 'all' });
     },
     onError,
   });

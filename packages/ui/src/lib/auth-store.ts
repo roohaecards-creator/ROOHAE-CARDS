@@ -47,7 +47,7 @@ export function createAuthStore(storageKey: string): ReturnType<typeof buildStor
 }
 
 function buildStore(storageKey: string) {
-  return create<AuthState>()(
+  const store = create<AuthState>()(
     persist(
       (set) => ({
         user: null,
@@ -77,4 +77,27 @@ function buildStore(storageKey: string) {
       },
     ),
   );
+
+  // Sync refreshed access tokens & re-authenticated sessions across open browser tabs.
+  if (typeof window !== 'undefined') {
+    window.addEventListener('storage', (e) => {
+      if (e.key !== storageKey || !e.newValue) return;
+      try {
+        const parsed = JSON.parse(e.newValue) as {
+          state?: { user?: User | null; tokens?: AuthTokens | null };
+        };
+        if (parsed?.state?.tokens?.accessToken) {
+          store.setState({
+            ...(parsed.state.user ? { user: parsed.state.user } : {}),
+            tokens: parsed.state.tokens,
+            sessionExpired: false,
+          });
+        }
+      } catch {
+        // Ignore malformed cross-tab storage payloads.
+      }
+    });
+  }
+
+  return store;
 }

@@ -61,6 +61,7 @@ export class BrushEngine extends BaseDrawTool {
       hasControls: false,
       hasBorders: false,
     });
+    (this.previewImage as any)._roohTransient = true;
     this.canvas.add(this.previewImage);
 
     this.drawStamp(pointer, e.e?.pressure ?? 0.5);
@@ -149,6 +150,7 @@ export class BrushEngine extends BaseDrawTool {
         roohDrawStyle: 'draw-brush',
       } as any);
       this.canvas.add(img);
+      this.canvas.requestRenderAll();
       this.editor.commit();
     });
   }

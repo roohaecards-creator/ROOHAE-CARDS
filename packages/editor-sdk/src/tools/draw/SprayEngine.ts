@@ -62,6 +62,7 @@ export class SprayEngine extends BaseDrawTool {
       hasControls: false,
       hasBorders: false,
     });
+    (this.previewImage as any)._roohTransient = true;
     this.canvas.add(this.previewImage);
 
     this.startSprayLoop();
@@ -170,6 +171,7 @@ export class SprayEngine extends BaseDrawTool {
         roohDrawStyle: 'draw-spray',
       } as any);
       this.canvas.add(img);
+      this.canvas.requestRenderAll();
       this.editor.commit();
     });
   }

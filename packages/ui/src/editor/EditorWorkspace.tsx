@@ -14,7 +14,7 @@
  * - packages/editor-sdk/src/react/useRoohaeEditor.ts (canvas lifecycle and reactive state hook)
  */
 
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { DesignDocument, Font } from '@roohae/shared';
 import {
   loadFonts,
@@ -40,15 +40,19 @@ export interface EditorWorkspaceProps {
   onBack: () => void;
   onPreview?: () => void;
   resolveAsset: (assetId: string) => string | undefined;
+  fetchImageBlob?: (url: string) => Promise<Blob>;
   uploadGeneratedAsset?: (
     blob: Blob,
     fileName: string,
     purpose?: GeneratedAssetPurpose,
   ) => Promise<{ id: string; url: string }>;
   /** Called (debounce upstream) whenever the design changes — autosave hook. */
-  onDocumentChange?: () => void;
+  onDocumentChange?: (seq?: number) => void;
   onReady?: (editor: RoohaeEditor) => void;
   saveStatus?: SaveStatus;
+  lastSavedAt?: number | null;
+  saveError?: string | null;
+  onRetrySave?: () => void;
   topBarActions?: ReactNode;
   sidebarSections: SidebarSection[];
   assetBrowser?: AssetBrowserProps;
@@ -62,8 +66,9 @@ export interface EditorWorkspaceProps {
  * editor and the user project editor. All canvas behavior flows through the
  * Editor SDK — no Fabric imports anywhere in this tree.
  */
-export function EditorWorkspace(props: EditorWorkspaceProps) {
+export const EditorWorkspace = memo(function EditorWorkspace(props: EditorWorkspaceProps) {
   const stageRef = useRef<HTMLDivElement>(null);
+  const canvasWrapRef = useRef<HTMLDivElement>(null);
   const [contextMenu, setContextMenu] = useState<{ x: number; y: number; isOpen: boolean }>({ x: 0, y: 0, isOpen: false });
 
   // Draw Toolbar State
@@ -83,6 +88,7 @@ export function EditorWorkspace(props: EditorWorkspaceProps) {
     mode: props.mode,
     document: props.document,
     resolveAsset: props.resolveAsset,
+    fetchImageBlob: props.fetchImageBlob,
     uploadGeneratedAsset: props.uploadGeneratedAsset,
     onDocumentChange: props.onDocumentChange,
   });
@@ -111,6 +117,39 @@ export function EditorWorkspace(props: EditorWorkspaceProps) {
       }
     };
   }, [editor]);
+
+  // Keep Fabric's DOM offset synchronized whenever the viewport or canvas stage resizes.
+  useEffect(() => {
+    if (!editor || !ready || typeof ResizeObserver === 'undefined') return;
+    let rafId: number | null = null;
+    const syncOffset = () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        editor.syncCanvasOffset();
+      });
+    };
+    const observer = new ResizeObserver(syncOffset);
+    if (stageRef.current) observer.observe(stageRef.current);
+    if (canvasWrapRef.current) observer.observe(canvasWrapRef.current);
+    return () => {
+      observer.disconnect();
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, [editor, ready]);
+
+  const placeholders = useMemo(
+    () => (editor && ready ? editor.getImagePlaceholders() : []),
+    [editor, ready, layers, selection],
+  );
+  const editableFields = useMemo(
+    () => (editor && ready ? editor.getEditableFields() : []),
+    [editor, ready, layers, selection],
+  );
+  const closeContextMenu = useCallback(
+    () => setContextMenu((prev) => (prev.isOpen ? { ...prev, isOpen: false } : prev)),
+    [],
+  );
 
   // KEYBOARD SHORTCUTS:
   // Handles Delete, Undo (Ctrl+Z), Redo (Ctrl+Y), Duplicate (Ctrl+D), Copy (Ctrl+C), Paste (Ctrl+V),
@@ -188,6 +227,9 @@ export function EditorWorkspace(props: EditorWorkspaceProps) {
         canUndo={canUndo}
         canRedo={canRedo}
         saveStatus={props.saveStatus}
+        lastSavedAt={props.lastSavedAt}
+        saveError={props.saveError}
+        onRetrySave={props.onRetrySave}
         actions={props.topBarActions}
       />
 
@@ -197,9 +239,9 @@ export function EditorWorkspace(props: EditorWorkspaceProps) {
             editor={editor}
             sections={props.sidebarSections}
             assetBrowser={props.assetBrowser}
-            placeholders={editor && ready ? editor.getImagePlaceholders() : []}
+            placeholders={placeholders}
             placeholderBrowser={props.placeholderBrowser}
-            editableFields={editor && ready ? editor.getEditableFields() : []}
+            editableFields={editableFields}
             fonts={props.fonts}
             layers={layers}
             pages={pages}
@@ -228,7 +270,7 @@ export function EditorWorkspace(props: EditorWorkspaceProps) {
                 <Skeleton className="h-full w-full" />
               </div>
             )}
-            <div className="shadow-float ring-1 ring-slate-900/5">
+            <div ref={canvasWrapRef} className="shadow-float ring-1 ring-slate-900/5 touch-none">
               <canvas ref={canvasRef} />
             </div>
           </div>
@@ -259,10 +301,10 @@ export function EditorWorkspace(props: EditorWorkspaceProps) {
         x={contextMenu.x} 
         y={contextMenu.y} 
         isOpen={contextMenu.isOpen} 
-        onClose={() => setContextMenu(prev => ({ ...prev, isOpen: false }))} 
+        onClose={closeContextMenu} 
         editor={editor}
         selection={selection}
       />
     </div>
   );
-}
+});

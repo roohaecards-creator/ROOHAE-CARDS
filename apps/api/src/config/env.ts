@@ -51,3 +51,12 @@ if (!parsed.success) {
 
 export const env = parsed.data;
 export const isProd = env.NODE_ENV === 'production';
+
+// Ensure production frontend origins are always allowed without wildcard credentials.
+if (isProd) {
+  for (const origin of ['https://roohae.com', 'https://www.roohae.com']) {
+    if (!env.CORS_ORIGINS.includes(origin)) {
+      env.CORS_ORIGINS.push(origin);
+    }
+  }
+}
