@@ -65,18 +65,23 @@ export function SessionRecoveryDialog({
   return (
     <Dialog open={open} onOpenChange={() => undefined}>
       <DialogContent
-        title="Session expired — sign in to keep your work"
-        description="Your unsaved edits are preserved locally. Sign in again to continue saving."
+        title="Session expired — sign in to continue"
+        description="Your unsaved edits are preserved locally. Sign in again to resume saving to your workspace."
+        hideClose
         className="max-w-md"
       >
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
-          <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-800">
-            <Lock className="h-4 w-4 shrink-0" />
-            <span>Signed in as <strong>{email}</strong></span>
+          <div className="flex items-center gap-2.5 rounded-2xl border border-[#E5D7BC] bg-[#F7F1E4] px-3.5 py-2.5 text-[12.5px] text-[#6D552E]">
+            <Lock className="h-4 w-4 shrink-0 text-[#9A7B47]" />
+            <span className="truncate">
+              Signed in as <strong className="font-semibold text-[#222222]">{email}</strong>
+            </span>
           </div>
 
           <div className="space-y-1.5">
-            <Label htmlFor="recovery-password">Password</Label>
+            <Label htmlFor="recovery-password" className="text-[#222222]">
+              Password
+            </Label>
             <Input
               id="recovery-password"
               type="password"
@@ -85,18 +90,30 @@ export function SessionRecoveryDialog({
               placeholder="Enter your password"
               autoFocus
               required
+              className="rounded-xl border-[#E7E0D3] bg-white focus:border-[#C4AA78]"
             />
           </div>
 
           {error && (
-            <p className="text-xs font-medium text-red-600">{error}</p>
+            <div className="rounded-xl border border-[#E6C7C6] bg-[#FDF6F6] px-3 py-2 text-[12px] font-medium text-[#8F3533]">
+              {error}
+            </div>
           )}
 
-          <div className="flex items-center justify-end gap-2 pt-2">
-            <Button type="button" variant="outline" onClick={onDiscardAndLogin}>
+          <div className="flex flex-col-reverse gap-2 pt-2 sm:flex-row sm:justify-end">
+            <Button
+              type="button"
+              variant="outline"
+              onClick={onDiscardAndLogin}
+              className="rounded-xl border-[#E7E0D3] bg-[#F8F6F0] text-[#222222] hover:bg-[#EFEAE0]"
+            >
               Go to Login
             </Button>
-            <Button type="submit" loading={submitting}>
+            <Button
+              type="submit"
+              loading={submitting}
+              className="rounded-xl bg-[#222222] text-white hover:bg-[#353535]"
+            >
               Continue Editing
             </Button>
           </div>

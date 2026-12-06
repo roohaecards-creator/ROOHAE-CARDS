@@ -14,7 +14,7 @@
 
 'use client';
 
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { MoreHorizontal, Search, UploadCloud } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import {
@@ -30,6 +30,7 @@ import {
   DropdownMenuTrigger,
   EmptyState,
   Input,
+  RoohaeDeleteDialog,
   Skeleton,
   Tabs,
   TabsList,
@@ -56,11 +57,18 @@ export default function UploadsPage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [panel, setPanel] = useState<AssetPanelType>('all');
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [dragging, setDragging] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string; thumbUrl: string } | null>(null);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedSearch(search), 250);
+    return () => window.clearTimeout(t);
+  }, [search]);
 
   // API QUERIES & MUTATIONS:
   // Fetches asset library and handles file uploads / deletions
-  const { data, isLoading } = useAssets({ kind: PANEL_KIND[panel], search });
+  const { data, isLoading } = useAssets({ kind: PANEL_KIND[panel], search: debouncedSearch });
   const uploadMutation = useUploadAssets();
   const deleteMutation = useDeleteAsset();
 
@@ -191,8 +199,17 @@ export default function UploadsPage() {
                           View original
                         </DropdownMenuItem>
                         {/* BUTTON:
-                            Delete asset -> DELETE /api/v1/assets/:id */}
-                        <DropdownMenuItem destructive onSelect={() => deleteMutation.mutate(asset.id)}>
+                            Delete asset -> opens confirmation modal */}
+                        <DropdownMenuItem
+                          destructive
+                          onSelect={() =>
+                            setDeleteTarget({
+                              id: asset.id,
+                              name: asset.originalName,
+                              thumbUrl: thumb ?? asset.url,
+                            })
+                          }
+                        >
                           Delete
                         </DropdownMenuItem>
                       </DropdownMenuContent>
@@ -211,6 +228,29 @@ export default function UploadsPage() {
           })}
         </div>
       )}
+
+      <RoohaeDeleteDialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+        title="Delete this asset?"
+        description="This item will be removed from your asset library. Make sure it is no longer needed before continuing."
+        itemName={deleteTarget?.name}
+        confirmLabel="Delete asset"
+        loading={deleteMutation.isPending}
+        preview={
+          deleteTarget ? (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img src={deleteTarget.thumbUrl} alt={deleteTarget.name} className="h-full w-full object-cover" />
+          ) : undefined
+        }
+        onConfirm={async () => {
+          if (!deleteTarget) return;
+          await deleteMutation.mutateAsync(deleteTarget.id);
+          setDeleteTarget(null);
+        }}
+      />
     </>
   );
 }

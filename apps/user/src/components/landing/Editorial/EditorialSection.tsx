@@ -60,23 +60,36 @@ export function EditorialSection() {
     const container = containerRef.current;
     if (!container) return;
 
-    const onScroll = () => {
-      const scrollY      = window.scrollY;
-      const containerTop = container.getBoundingClientRect().top + window.scrollY;
-      const containerH   = container.offsetHeight;
-      const rowH         = containerH / ROWS.length;
-      const progress     = scrollY - containerTop;
+    let rafId = 0;
+    const measure = () => {
+      rafId = 0;
+      const scrollY = window.scrollY;
+      const containerTop = container.getBoundingClientRect().top + scrollY;
+      const containerH = container.offsetHeight;
+      if (containerH <= 0) return;
+      const rowH = containerH / ROWS.length;
+      const progress = scrollY - containerTop;
 
       if (progress < 0 || progress > containerH) {
-        setScrollIndex(null);
+        setScrollIndex((prev) => (prev === null ? prev : null));
         return;
       }
-      setScrollIndex(Math.min(Math.floor(progress / rowH), ROWS.length - 1));
+      const nextIdx = Math.min(Math.floor(progress / rowH), ROWS.length - 1);
+      setScrollIndex((prev) => (prev === nextIdx ? prev : nextIdx));
+    };
+
+    const onScroll = () => {
+      if (rafId === 0) {
+        rafId = window.requestAnimationFrame(measure);
+      }
     };
 
     window.addEventListener("scroll", onScroll, { passive: true });
-    onScroll();
-    return () => window.removeEventListener("scroll", onScroll);
+    measure();
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      if (rafId !== 0) window.cancelAnimationFrame(rafId);
+    };
   }, []);
 
   /* Hover wins over scroll when a row is hovered */

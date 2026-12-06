@@ -15,7 +15,7 @@
 
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import {
   FolderOpen,
   LayoutDashboard,
@@ -35,6 +35,7 @@ import {
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
+  RoohaeConfirmDialog,
   Skeleton,
 } from '@roohae/ui';
 import { api, useAuthStore } from '@/lib/api';
@@ -53,6 +54,8 @@ export function AdminShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const { user, hydrated, clear } = useAuthStore();
+  const [logoutOpen, setLogoutOpen] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
 
   useEffect(() => {
     if (hydrated && (!user || user.role !== 'admin')) router.replace('/login');
@@ -127,12 +130,7 @@ export function AdminShell({ children }: { children: ReactNode }) {
               <DropdownMenuSeparator />
               <DropdownMenuItem
                 destructive
-                onSelect={() => {
-                  void api.logoutSession().finally(() => {
-                    clear();
-                    router.replace('/');
-                  });
-                }}
+                onSelect={() => setLogoutOpen(true)}
               >
                 <LogOut className="h-4 w-4" /> Sign out
               </DropdownMenuItem>
@@ -161,6 +159,27 @@ export function AdminShell({ children }: { children: ReactNode }) {
           </div>
         </footer>
       </main>
+
+      <RoohaeConfirmDialog
+        open={logoutOpen}
+        onOpenChange={setLogoutOpen}
+        title="Sign out of Roohae Admin?"
+        description="You will need to sign in again to manage templates and assets."
+        confirmLabel="Sign out"
+        tone="warning"
+        loading={loggingOut}
+        onConfirm={async () => {
+          setLoggingOut(true);
+          try {
+            await api.logoutSession();
+          } finally {
+            clear();
+            setLoggingOut(false);
+            setLogoutOpen(false);
+            router.replace('/');
+          }
+        }}
+      />
     </div>
   );
 }

@@ -19,6 +19,9 @@ export {
   unwrap,
   resolveGridFsAssetUrl,
   createAuthenticatedImageFetcher,
+  computeUploadTimeoutMs,
+  classifyUploadError,
+  type UploadErrorCategory,
   type RoohaeApiClient,
   type TokenStore,
 } from './lib/api';
@@ -46,16 +49,36 @@ export {
   type SaveControllerHandlers,
   type SaveControllerOptions,
 } from './lib/save-controller';
+export {
+  ImageUploadTracker,
+  savePendingUploadMeta,
+  loadPendingUploadMeta,
+  clearPendingUploadMeta,
+  type ImageUploadEntry,
+  type ImageUploadState,
+} from './lib/image-upload-state';
 export { useEditorSaveManager, type UseEditorSaveManagerOptions } from './lib/save-manager';
+export {
+  auditedHardRedirect,
+  getNavigationDiagnostics,
+  getEditorLifecycleDiagnostics,
+  recordNavigationEvent,
+  recordEditorLifecycleEvent,
+  isEditorPathname,
+  type NavigationDiagnosticEvent,
+  type EditorLifecycleDiagnostic,
+} from './lib/navigation-policy';
 
 // primitives
 export * from './components/basics';
 export * from './components/overlays';
 export * from './components/controls';
 export { GridFsThumbnail, type GridFsThumbnailProps } from './components/GridFsThumbnail';
+export { RoohaeErrorBoundary, type RoohaeErrorBoundaryProps } from './components/RoohaeErrorBoundary';
 
 // editor
 export { EditorWorkspace, type EditorWorkspaceProps } from './editor/EditorWorkspace';
+export { PreviewCardDialog, type PreviewCardDialogProps } from './editor/PreviewCardDialog';
 export { type SaveStatus } from './editor/TopBar';
 export { type AssetBrowserProps, type SidebarSection } from './editor/LeftSidebar';
 export {
@@ -74,3 +97,16 @@ export {
   SaveConflictDialog,
   type SaveConflictDialogProps,
 } from './editor/SaveConflictDialog';
+export { TemplateVersionHistoryDialog } from './editor/TemplateVersionHistoryDialog';
+export {
+  RoohaeConfirmDialog,
+  RoohaeDeleteDialog,
+  RoohaeAlertDialog,
+  RoohaeLoadingDialog,
+  type RoohaeConfirmDialogProps,
+  type RoohaeDeleteDialogProps,
+  type RoohaeAlertDialogProps,
+  type RoohaeLoadingDialogProps,
+  type RoohaeDialogTone,
+} from './components/RoohaeDialogs';
+export { RoohaeModal } from './components/overlays';

@@ -3,6 +3,9 @@ import type { NextConfig } from 'next';
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   transpilePackages: ['@roohae/shared', '@roohae/editor-sdk', '@roohae/ui'],
+  experimental: {
+    optimizePackageImports: ['lucide-react', '@roohae/ui', '@roohae/editor-sdk', '@roohae/shared'],
+  },
   images: {
     remotePatterns: [
       { protocol: 'http', hostname: 'localhost' },

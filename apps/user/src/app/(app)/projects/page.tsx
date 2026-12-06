@@ -14,8 +14,9 @@
 
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { FolderHeart, MoreHorizontal, Search } from 'lucide-react';
 import {
   Button,
@@ -24,16 +25,31 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
   GridFsThumbnail,
+  RoohaeDeleteDialog,
   Skeleton,
 } from '@roohae/ui';
 import { api, API_BASE_URL } from '@/lib/api';
 import { useDeleteProject, useProjects } from '@/lib/queries';
 
 export default function ProjectsPage() {
+  const router = useRouter();
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<{
+    id: string;
+    title: string;
+    thumbnailAssetId?: string;
+    thumbnailUrl?: string;
+  } | null>(null);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedSearch(search), 250);
+    return () => window.clearTimeout(t);
+  }, [search]);
+
   // API QUERIES & MUTATIONS:
   // Fetches user's saved projects and handles project deletion
-  const { data: projects, isLoading } = useProjects(search);
+  const { data: projects, isLoading } = useProjects(debouncedSearch);
   const deleteMutation = useDeleteProject();
 
   return (
@@ -79,7 +95,8 @@ export default function ProjectsPage() {
           {/* BUTTON:
               Navigate to template gallery */}
           <button
-            onClick={() => (window.location.href = '/dashboard')}
+            type="button"
+            onClick={() => router.push('/dashboard')}
             className="mt-6 rounded-full bg-[#1F1F1F] px-6 py-2.5 text-[14px] font-medium text-white transition-all hover:bg-[#3A3A3A]"
           >
             Browse templates
@@ -143,15 +160,22 @@ export default function ProjectsPage() {
                     {/* BUTTON:
                         Open project in editor */}
                     <DropdownMenuItem
-                      onSelect={() => (window.location.href = `/editor/${project.id}`)}
+                      onSelect={() => router.push(`/editor/${project.id}`)}
                     >
                       Open
                     </DropdownMenuItem>
                     {/* BUTTON:
-                        Delete project -> DELETE /api/v1/projects/:id */}
+                        Delete project -> opens confirmation modal */}
                     <DropdownMenuItem
                       destructive
-                      onSelect={() => deleteMutation.mutate(project.id)}
+                      onSelect={() =>
+                        setDeleteTarget({
+                          id: project.id,
+                          title: project.title,
+                          thumbnailAssetId: project.thumbnailAssetId,
+                          thumbnailUrl: project.thumbnailUrl,
+                        })
+                      }
                     >
                       Delete
                     </DropdownMenuItem>
@@ -162,6 +186,40 @@ export default function ProjectsPage() {
           ))}
         </div>
       )}
+
+      <RoohaeDeleteDialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+        title="Delete this design?"
+        description="This saved design will be permanently removed from My Designs. Make sure you no longer need it before continuing."
+        itemName={deleteTarget?.title}
+        confirmLabel="Delete design"
+        loading={deleteMutation.isPending}
+        preview={
+          deleteTarget ? (
+            <GridFsThumbnail
+              apiClient={api}
+              apiBaseUrl={API_BASE_URL}
+              thumbnailAssetId={deleteTarget.thumbnailAssetId}
+              thumbnailUrl={deleteTarget.thumbnailUrl}
+              alt={deleteTarget.title}
+              className="h-full w-full object-cover"
+              fallback={
+                <div className="flex h-full items-center justify-center">
+                  <FolderHeart className="h-4 w-4 text-[#C5A572]/50" />
+                </div>
+              }
+            />
+          ) : undefined
+        }
+        onConfirm={async () => {
+          if (!deleteTarget) return;
+          await deleteMutation.mutateAsync(deleteTarget.id);
+          setDeleteTarget(null);
+        }}
+      />
     </>
   );
 }

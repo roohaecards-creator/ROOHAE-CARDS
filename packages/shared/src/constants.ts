@@ -96,3 +96,18 @@ export function toPixels(value: number, unit: MeasurementUnit, dpi = 300): numbe
       return Math.round(value * dpi);
   }
 }
+
+export const PROJECT_TITLE_MAX_LENGTH = 120;
+
+/**
+ * Generates an independent default user project title from a source template title
+ * (e.g. "Javix - Sample" -> "Javix - Sample Copy"), bounded to 120 characters.
+ */
+export function formatDefaultProjectTitle(templateTitle: string): string {
+  const base = templateTitle.trim() || 'Untitled Design';
+  const suffix = ' Copy';
+  if (base.length + suffix.length <= PROJECT_TITLE_MAX_LENGTH) {
+    return `${base}${suffix}`;
+  }
+  return `${base.slice(0, PROJECT_TITLE_MAX_LENGTH - suffix.length).trimEnd()}${suffix}`;
+}

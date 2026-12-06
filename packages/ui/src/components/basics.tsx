@@ -31,7 +31,7 @@ const buttonVariants = cva(
     variants: {
       variant: {
         primary:
-          'bg-[#1F1F1F] text-white shadow-sm hover:bg-[#2A2A2A] hover:-translate-y-[1px]',
+          'bg-[#1F1F1F] text-white shadow-sm hover:bg-[#2A2A2A] [@media(hover:hover)]:hover:-translate-y-[1px]',
         secondary:
           'bg-[#FFFDF9] border border-[#E7DDD6] text-[#1F1F1F] hover:bg-[#F8F4EF]',
         outline:
@@ -59,9 +59,10 @@ export interface ButtonProps
 }
 
 export const Button = forwardRef<HTMLButtonElement, ButtonProps>(
-  ({ className, variant, size, loading, disabled, children, ...props }, ref) => (
+  ({ className, variant, size, loading, disabled, type = 'button', children, ...props }, ref) => (
     <button
       ref={ref}
+      type={type}
       className={cn(buttonVariants({ variant, size }), className)}
       disabled={disabled || loading}
       suppressHydrationWarning

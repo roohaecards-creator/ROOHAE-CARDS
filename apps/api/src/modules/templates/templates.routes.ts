@@ -16,6 +16,7 @@ import { Router } from 'express';
 import type { Request, Response } from 'express';
 import {
   createTemplateSchema,
+  publishTemplateSchema,
   syncTemplateThumbnailSchema,
   updateTemplateSchema,
   updateTemplateStatusSchema,
@@ -85,6 +86,47 @@ templatesRoutes.patch(
   validate(syncTemplateThumbnailSchema),
   asyncHandler(async (req: Request, res: Response) => {
     ok(res, await templatesService.syncThumbnail(req.auth!.userId, req.params.id!, req.body));
+  }),
+);
+
+templatesRoutes.get(
+  '/:id/published-version',
+  requireAuth,
+  asyncHandler(async (req: Request, res: Response) => {
+    ok(res, await templatesService.getPublishedVersionInfo(req.params.id!));
+  }),
+);
+
+templatesRoutes.get(
+  '/:id/versions',
+  ...requireAdmin,
+  asyncHandler(async (req: Request, res: Response) => {
+    ok(res, await templatesService.listVersions(req.auth!.userId, req.params.id!));
+  }),
+);
+
+templatesRoutes.get(
+  '/:id/versions/:versionId',
+  ...requireAdmin,
+  asyncHandler(async (req: Request, res: Response) => {
+    ok(res, await templatesService.getVersion(req.auth!.userId, req.params.id!, req.params.versionId!));
+  }),
+);
+
+templatesRoutes.post(
+  '/:id/publish',
+  ...requireAdmin,
+  validate(publishTemplateSchema),
+  asyncHandler(async (req: Request, res: Response) => {
+    ok(res, await templatesService.publishNewVersion(req.auth!.userId, req.params.id!, req.body));
+  }),
+);
+
+templatesRoutes.post(
+  '/:id/versions/:versionId/rollback',
+  ...requireAdmin,
+  asyncHandler(async (req: Request, res: Response) => {
+    ok(res, await templatesService.rollbackToVersion(req.auth!.userId, req.params.id!, req.params.versionId!));
   }),
 );
 

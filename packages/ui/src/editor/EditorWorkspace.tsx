@@ -37,6 +37,7 @@ export interface EditorWorkspaceProps {
   document: DesignDocument | undefined;
   title: string;
   onTitleChange?: (title: string) => void;
+  onRenameTitle?: (title: string) => Promise<void> | void;
   onBack: () => void;
   onPreview?: () => void;
   resolveAsset: (assetId: string) => string | undefined;
@@ -221,6 +222,7 @@ export const EditorWorkspace = memo(function EditorWorkspace(props: EditorWorksp
       <EditorTopBar
         title={props.title}
         onTitleChange={props.onTitleChange}
+        onRenameTitle={props.onRenameTitle}
         onBack={props.onBack}
         onPreview={props.onPreview}
         editor={editor}

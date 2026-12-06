@@ -29,8 +29,8 @@ import { asyncHandler, buildMeta, created, ok, parsePagination } from '../../lib
 import { ApiError } from '../../lib/errors';
 import { verifyAccessToken, verifyMediaToken } from '../../lib/tokens';
 import { getStorage } from '../../storage';
-import type { AssetDocument } from './asset.model';
-import { assetsService, isPrivateAssetDoc } from './assets.service';
+import { AssetModel, type AssetDocument } from './asset.model';
+import { assetsService, isPrivateAssetDoc, serializeAsset } from './assets.service';
 
 export const assetsRoutes = Router();
 
@@ -305,15 +305,38 @@ assetsRoutes.post(
 assetsRoutes.post(
   '/replacements',
   requireAuth,
+  asyncHandler(async (req: Request, res: Response, next) => {
+    const opHeader = req.headers['x-upload-operation-id'];
+    const operationId = typeof opHeader === 'string' && opHeader.trim() ? opHeader.trim().slice(0, 120) : undefined;
+    if (operationId) {
+      const existing = await AssetModel.findOne({
+        uploadedBy: req.auth!.userId,
+        uploadOperationId: operationId,
+      }).exec();
+      if (existing) {
+        const storage = getStorage();
+        if (existing.gridFsFileId && (await storage.findFileById(existing.gridFsFileId))) {
+          created(res, [serializeAsset(existing, { userId: req.auth!.userId, role: req.auth!.role })]);
+          return;
+        }
+      }
+    }
+    next();
+  }),
   replacementUpload.single('file'),
   asyncHandler(async (req: Request, res: Response) => {
     const file = req.file as StreamedGridFsFile | undefined;
     if (!file) throw ApiError.badRequest('No file uploaded');
 
+    const opHeader = req.headers['x-upload-operation-id'];
+    const uploadOperationId =
+      typeof opHeader === 'string' && opHeader.trim() ? opHeader.trim().slice(0, 120) : undefined;
+
     const options = {
       folder: 'user-replacements',
       actorRole: req.auth!.role,
       scope: 'user' as const,
+      uploadOperationId,
     };
 
     created(res, [await assetsService.uploadFromGridFs(req.auth!.userId, file, options)]);

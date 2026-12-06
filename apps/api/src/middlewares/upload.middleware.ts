@@ -18,6 +18,7 @@ import path from 'node:path';
 import { PassThrough, Transform } from 'node:stream';
 import type { Request } from 'express';
 import multer, { MulterError, type StorageEngine } from 'multer';
+import sharp from 'sharp';
 import {
   ALLOWED_ASSET_MIME_TYPES,
   FONT_EXTENSIONS,
@@ -40,10 +41,19 @@ const FONT_MIME_BY_EXT: Record<string, string> = {
   '.woff2': 'font/woff2',
 };
 
+export interface PrecomputedThumb {
+  buffer: Buffer;
+  width?: number;
+  height?: number;
+  origWidth?: number;
+  origHeight?: number;
+}
+
 export interface StreamedGridFsFile extends Express.Multer.File {
   gridFsFileId: string;
   sha256: string;
   sizeBytes: number;
+  precomputedThumb?: PrecomputedThumb;
 }
 
 interface GridFsEngineOptions {
@@ -147,6 +157,42 @@ class GridFsMulterStorage implements StorageEngine {
     let headerLen = 0;
     let headerVerified = false;
     const pass = new PassThrough();
+    const isRasterImage =
+      this.opts.kind === 'image' && contentType.startsWith('image/') && contentType !== 'image/svg+xml';
+
+    // Tee raster images into a streaming Sharp thumbnailer in parallel with GridFS
+    // so we never have to re-download multi-MB originals from MongoDB Atlas afterwards.
+    let thumbPromise: Promise<PrecomputedThumb | undefined> = Promise.resolve(undefined);
+    let thumbStream: PassThrough | null = null;
+    let sharpThumb: ReturnType<typeof sharp> | null = null;
+    let sharpMeta: ReturnType<typeof sharp> | null = null;
+    if (isRasterImage) {
+      thumbStream = new PassThrough();
+      thumbStream.on('error', () => undefined);
+      sharpThumb = sharp({ failOn: 'none', limitInputPixels: false })
+        .rotate()
+        .resize(480, 480, { fit: 'inside', withoutEnlargement: true })
+        .webp({ quality: 80 });
+      sharpMeta = sharp({ failOn: 'none', limitInputPixels: false });
+      sharpThumb.on('error', () => undefined);
+      sharpMeta.on('error', () => undefined);
+      thumbStream.pipe(sharpThumb);
+      thumbStream.pipe(sharpMeta);
+      thumbPromise = Promise.all([
+        sharpThumb.toBuffer({ resolveWithObject: true }).catch(() => undefined),
+        sharpMeta.metadata().catch(() => undefined),
+      ]).then(([webp, meta]) =>
+        webp
+          ? {
+              buffer: webp.data,
+              width: webp.info.width,
+              height: webp.info.height,
+              origWidth: meta?.width,
+              origHeight: meta?.height,
+            }
+          : undefined,
+      );
+    }
 
     const headerInspector = new Transform({
       transform: (chunk: Buffer, _encoding, done) => {
@@ -206,19 +252,47 @@ class GridFsMulterStorage implements StorageEngine {
       },
     });
 
+    const cleanupThumbStreams = () => {
+      if (thumbStream) {
+        headerInspector.unpipe(thumbStream);
+        thumbStream.destroy();
+      }
+      sharpThumb?.destroy();
+      sharpMeta?.destroy();
+    };
+
+    let clientAborted = false;
+    const onReqAborted = () => {
+      clientAborted = true;
+      const abortErr = new Error('Client aborted upload');
+      headerInspector.destroy(abortErr);
+      pass.destroy(abortErr);
+      cleanupThumbStreams();
+    };
+    req.once('aborted', onReqAborted);
+
     file.stream.on('error', (err) => headerInspector.destroy(err));
     headerInspector.on('error', (err) => {
       file.stream.unpipe(headerInspector);
       file.stream.resume();
       pass.destroy(err);
+      cleanupThumbStreams();
     });
     file.stream.pipe(headerInspector).pipe(pass);
+    if (thumbStream) {
+      headerInspector.pipe(thumbStream);
+    }
 
-    void uploadPromise
-      .then(async (stored) => {
-        if (truncated || (file.stream as { truncated?: boolean }).truncated) {
+    void Promise.all([uploadPromise, thumbPromise])
+      .then(async ([stored, precomputedThumb]) => {
+        req.off('aborted', onReqAborted);
+        if (clientAborted || truncated || (file.stream as { truncated?: boolean }).truncated) {
           await storage.deleteById(stored.fileId).catch(() => undefined);
-          cb(new MulterError('LIMIT_FILE_SIZE', file.fieldname));
+          cb(
+            clientAborted
+              ? ApiError.badRequest('Upload connection closed before completion')
+              : new MulterError('LIMIT_FILE_SIZE', file.fieldname),
+          );
           return;
         }
         cb(null, {
@@ -226,9 +300,11 @@ class GridFsMulterStorage implements StorageEngine {
           sha256: stored.sha256,
           sizeBytes: stored.sizeBytes,
           size: stored.sizeBytes,
+          precomputedThumb,
         });
       })
       .catch((err) => {
+        req.off('aborted', onReqAborted);
         cb(err);
       });
   }

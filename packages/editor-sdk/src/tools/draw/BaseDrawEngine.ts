@@ -37,7 +37,7 @@ export abstract class BaseDrawEngine extends BaseDrawTool {
    */
   protected getInitialPathOptions(): any {
     return {
-      fill: '',
+      fill: null,
       stroke: this.config.color,
       strokeWidth: this.config.thickness,
       strokeLineCap: 'round',

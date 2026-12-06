@@ -40,8 +40,10 @@ export interface AssetDoc {
   kind: AssetKind;
   originalName: string;
   mimeType: string;
-  /** Legacy/logical key of the ORIGINAL bytes — never recompressed. */
+  /** Logical key of the ORIGINAL bytes — never recompressed. */
   key: string;
+  /** Client-generated idempotency key preventing duplicate GridFS assets on retry. */
+  uploadOperationId?: string;
   /** MongoDB GridFS file ID in the roohaeImages bucket. */
   gridFsFileId?: string;
   /** Hex SHA-256 checksum of the original binary bytes. */
@@ -88,6 +90,7 @@ const assetSchema = new Schema<AssetDoc>(
     originalName: { type: String, required: true },
     mimeType: { type: String, required: true },
     key: { type: String, required: true, unique: true },
+    uploadOperationId: { type: String },
     gridFsFileId: { type: String, index: true },
     sha256: { type: String, index: true },
     sizeBytes: { type: Number, required: true },
@@ -118,6 +121,10 @@ assetSchema.index({ originalName: 'text', tags: 'text' });
 // Compound index covering the most common library browse pattern
 assetSchema.index({ scope: 1, kind: 1, createdAt: -1 });
 assetSchema.index({ uploadedBy: 1, scope: 1, createdAt: -1 });
+assetSchema.index(
+  { uploadedBy: 1, uploadOperationId: 1 },
+  { unique: true, partialFilterExpression: { uploadOperationId: { $type: 'string' } } },
+);
 assetSchema.index({ sha256: 1, uploadedBy: 1 });
 
 export const AssetModel: Model<AssetDoc> = model<AssetDoc>('Asset', assetSchema);

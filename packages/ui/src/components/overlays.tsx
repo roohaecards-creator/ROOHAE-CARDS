@@ -31,38 +31,49 @@ export const DialogClose = DialogPrimitive.Close;
 
 export const DialogContent = forwardRef<
   React.ElementRef<typeof DialogPrimitive.Content>,
-  React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & { title: string; description?: string }
->(({ className, title, description, children, ...props }, ref) => (
+  React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & {
+    title: string;
+    description?: string;
+    hideClose?: boolean;
+  }
+>(({ className, title, description, hideClose = false, children, ...props }, ref) => (
   <DialogPrimitive.Portal>
-    <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-slate-950/40 backdrop-blur-sm animate-fade-in" />
+    <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-[#222222]/32 backdrop-blur-[6px] transition-opacity duration-200 motion-reduce:transition-none data-[state=open]:animate-fade-in" />
     <DialogPrimitive.Content
       ref={ref}
       className={cn(
-        'fixed left-1/2 top-1/2 z-50 w-full max-w-lg -translate-x-1/2 -translate-y-1/2 rounded-3xl border border-[#E7DDD6] bg-[#FFFDF9] p-8 shadow-md animate-slide-up',
+        'fixed left-1/2 top-1/2 z-50 w-[calc(100vw-2rem)] max-w-lg max-h-[90dvh] overflow-y-auto -translate-x-1/2 -translate-y-1/2 rounded-[24px] border border-[#E7E0D3] bg-[#FBF9F4] p-6 text-[#222222] shadow-[0_24px_64px_-16px_rgba(34,34,34,0.18),0_4px_16px_-4px_rgba(34,34,34,0.06)] focus:outline-none motion-reduce:animate-none animate-slide-up',
         className,
       )}
       {...props}
     >
       <div className="mb-4 flex items-start justify-between gap-4">
-        <div>
-          <DialogPrimitive.Title className="text-[20px] font-primary font-medium tracking-tight text-[#1F1F1F]">
+        <div className="min-w-0">
+          <DialogPrimitive.Title className="text-[19px] sm:text-[20px] font-primary font-semibold leading-snug tracking-tight text-[#222222]">
             {title}
           </DialogPrimitive.Title>
           {description && (
-            <DialogPrimitive.Description className="mt-1.5 text-[14px] text-[#6B6B6B] font-secondary leading-relaxed">
+            <DialogPrimitive.Description className="mt-1.5 text-[13.5px] text-[#6E655B] font-secondary leading-relaxed">
               {description}
             </DialogPrimitive.Description>
           )}
         </div>
-        <DialogPrimitive.Close className="rounded-full p-2 text-[#6B6B6B] hover:bg-[#F8F4EF] hover:text-[#1F1F1F] transition-colors">
-          <X className="h-4 w-4" />
-        </DialogPrimitive.Close>
+        {!hideClose && (
+          <DialogPrimitive.Close
+            aria-label="Close dialog"
+            className="-mr-1.5 -mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[#6E655B] transition-colors hover:bg-[#EFEAE0] hover:text-[#222222] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#C4AA78]/70"
+          >
+            <X className="h-4 w-4" />
+          </DialogPrimitive.Close>
+        )}
       </div>
       {children}
     </DialogPrimitive.Content>
   </DialogPrimitive.Portal>
 ));
 DialogContent.displayName = 'DialogContent';
+
+export const RoohaeModal = DialogContent;
 
 /* --------------------------------------------------------------- Dropdown */
 

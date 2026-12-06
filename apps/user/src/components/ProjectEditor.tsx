@@ -24,14 +24,23 @@ import { toast } from 'sonner';
 import {
   collectAssetIds,
   EXPORT_FORMATS,
+  formatDefaultProjectTitle,
   type ExportFormat,
   type Project,
 } from '@roohae/shared';
-import { ExportService, loadFonts, type RoohaeEditor } from '@roohae/editor-sdk';
+import {
+  ExportService,
+  loadFonts,
+  resolvePreviewPair,
+  togglePreviewFlip,
+  type PreviewPairState,
+  type RoohaeEditor,
+} from '@roohae/editor-sdk';
 import {
   apiErrorMessage,
   Button,
   clearEditorRecoveryDraft,
+  clearPendingUploadMeta,
   createAuthenticatedImageFetcher,
   Dialog,
   DialogContent,
@@ -42,10 +51,17 @@ import {
   EditorSkeleton,
   EditorWorkspace,
   evaluateRecoveryDraft,
+  ImageUploadTracker,
   loadBestRecoveryDraft,
+  loadPendingUploadMeta,
+  PreviewCardDialog,
+  recordEditorLifecycleEvent,
   resolveGridFsAssetUrl,
+  RoohaeConfirmDialog,
+  RoohaeErrorBoundary,
   SaveConflictDialog,
   saveEditorRecoveryDraft,
+  savePendingUploadMeta,
   SessionRecoveryDialog,
   type EditorRecoveryDraft,
   useEditorSaveManager,
@@ -56,9 +72,12 @@ import {
   useCreateProject,
   useFonts,
   useProject,
+  useRenameProject,
   useResolveAssets,
   useSaveProject,
   useSyncProjectThumbnail,
+  useSyncProjectToLatest,
+  useMergeProjectTemplateUpdate,
   useTemplate,
   useUploadGeneratedAsset,
   useUploadReplacement,
@@ -84,6 +103,26 @@ export function ProjectEditor({
       ? crypto.randomUUID()
       : `req-${Date.now()}-${Math.random().toString(36).slice(2)}`,
   );
+  const editorSessionIdRef = useRef(`ed_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`);
+  useEffect(() => {
+    const route = typeof window !== 'undefined' ? window.location.pathname : '';
+    recordEditorLifecycleEvent({
+      sessionId: editorSessionIdRef.current,
+      event: 'editor_mount',
+      route,
+      documentId: initialProjectId ?? templateId,
+    });
+    return () => {
+      recordEditorLifecycleEvent({
+        sessionId: editorSessionIdRef.current,
+        event: 'editor_unmount',
+        route: typeof window !== 'undefined' ? window.location.pathname : route,
+        documentId: projectIdRef.current ?? templateId,
+      });
+    };
+    // Intentionally run once per ProjectEditor mount/unmount lifecycle.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const { user, sessionExpired, setSession, clear } = useAuthStore();
   useSessionKeepAlive(api, !sessionExpired);
 
@@ -94,13 +133,16 @@ export function ProjectEditor({
     refetch: refetchProject,
   } = useProject(projectId);
   // Draft sessions load the published template instead.
-  const { data: template, isLoading: templateLoading } = useTemplate(
+  const { data: template, isLoading: templateLoading, refetch: refetchTemplate } = useTemplate(
     projectId ? undefined : templateId,
   );
   const { data: fonts } = useFonts();
   const createMutation = useCreateProject();
   const saveMutation = useSaveProject(projectId);
   const syncThumbnailMutation = useSyncProjectThumbnail(projectId);
+  const syncProjectMutation = useSyncProjectToLatest(projectId);
+  const mergeProjectMutation = useMergeProjectTemplateUpdate(projectId);
+  const renameMutation = useRenameProject(projectId);
   const uploadReplacementMutation = useUploadReplacement();
   const uploadGeneratedMutation = useUploadGeneratedAsset();
 
@@ -119,6 +161,12 @@ export function ProjectEditor({
       if (!cancelled) {
         setRecoveredDraft(draft);
         setDraftChecked(true);
+        const pendingUploads = loadPendingUploadMeta(recoveryKey);
+        if (pendingUploads.length > 0) {
+          toast.warning(
+            `${pendingUploads.length} image upload${pendingUploads.length > 1 ? 's were' : ' was'} interrupted before saving — please re-upload if needed.`,
+          );
+        }
       }
     });
     return () => {
@@ -126,12 +174,33 @@ export function ProjectEditor({
     };
   }, [recoveryKey]);
 
-  const serverDataReady = !projectId || projectFetched;
+  // Never flip serverDataReady back to false once initial data has arrived
+  // (e.g. when setProjectId(created.id) transitions a draft session to a saved project).
+  const serverDataReadyNow = initialProjectId
+    ? projectFetched
+    : projectId
+      ? Boolean(project || template)
+      : Boolean(template);
+  const serverDataReadyOnceRef = useRef(false);
+  if (serverDataReadyNow) serverDataReadyOnceRef.current = true;
+  const serverDataReady = serverDataReadyOnceRef.current;
   const recoveryDecision = useMemo(() => {
     if (!recoveredDraft || !draftChecked || !serverDataReady) return 'none';
     if (projectId && !project) return 'none';
-    return evaluateRecoveryDraft(recoveredDraft, project?.updatedAt, project?.revision);
-  }, [recoveredDraft, draftChecked, serverDataReady, projectId, project]);
+    if (!projectId && !template) return 'none';
+    const authoritativeDoc = project?.document ?? template?.document;
+    if (
+      authoritativeDoc &&
+      recoveredDraft.document.pages.length !== authoritativeDoc.pages.length
+    ) {
+      return 'conflict';
+    }
+    return evaluateRecoveryDraft(
+      recoveredDraft,
+      project?.updatedAt ?? template?.updatedAt,
+      project?.revision ?? template?.revision,
+    );
+  }, [recoveredDraft, draftChecked, serverDataReady, projectId, project, template]);
   const useRecovered = recoveryDecision === 'restore';
   const resolvedInitialDoc = useRecovered ? recoveredDraft!.document : rawSourceDoc;
   const initialDocRef = useRef(resolvedInitialDoc);
@@ -140,7 +209,9 @@ export function ProjectEditor({
   }
   const sourceDoc = initialDocRef.current;
   const sourceTitle =
-    (useRecovered ? recoveredDraft!.title : undefined) ?? project?.title ?? template?.title ?? '';
+    (useRecovered ? recoveredDraft!.title : undefined) ??
+    project?.title ??
+    (template?.title ? formatDefaultProjectTitle(template.title) : '');
 
   /* ------------------------------------------------ readiness gate */
 
@@ -150,18 +221,32 @@ export function ProjectEditor({
     templateId: projectId ? undefined : templateId,
   });
 
-  // Fonts register with the browser BEFORE the canvas mounts — no swap flash.
+  // Register document-used fonts BEFORE the canvas mounts (unblocking fast startup),
+  // then warm remaining library fonts in the background.
   const [fontsReady, setFontsReady] = useState(false);
   useEffect(() => {
-    if (!fonts) return;
+    if (!fonts || !sourceDoc) return;
     let cancelled = false;
-    void loadFonts(fonts).finally(() => {
+    const usedFamilies = new Set<string>();
+    for (const page of sourceDoc.pages) {
+      for (const obj of page.objects) {
+        if (typeof obj.fontFamily === 'string' && obj.fontFamily) {
+          usedFamilies.add(obj.fontFamily);
+        }
+      }
+    }
+    const criticalFonts = fonts.filter((f) => usedFamilies.has(f.family));
+    const backgroundFonts = fonts.filter((f) => !usedFamilies.has(f.family));
+    void loadFonts(criticalFonts).finally(() => {
       if (!cancelled) setFontsReady(true);
+      if (!cancelled && backgroundFonts.length > 0) {
+        void loadFonts(backgroundFonts);
+      }
     });
     return () => {
       cancelled = true;
     };
-  }, [fonts]);
+  }, [fonts, sourceDoc]);
 
   // Never flip ready back to false after initial mount when new uploaded assets get saved.
   const assetsReadyNow = assetIds.length === 0 || Boolean(resolvedAssets);
@@ -215,10 +300,63 @@ export function ProjectEditor({
   const [title, setTitle] = useState('');
   const initializedRef = useRef(false);
   const [previewOpen, setPreviewOpen] = useState(false);
-  const [previewUrls, setPreviewUrls] = useState<string[]>([]);
-  const [previewFlipped, setPreviewFlipped] = useState(false);
+  const [previewPair, setPreviewPair] = useState<PreviewPairState | null>(null);
+  const [previewInitialUrl, setPreviewInitialUrl] = useState<string | null>(null);
+  const [previewPairedUrl, setPreviewPairedUrl] = useState<string | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const previewSessionRef = useRef(0);
   const [exporting, setExporting] = useState(false);
   const [resolvingConflict, setResolvingConflict] = useState(false);
+  const [templateUpdatePrompt, setTemplateUpdatePrompt] = useState<{
+    versionNumber: number;
+    versionId?: string;
+    publishedAt?: string;
+    thumbnailUrl?: string;
+    templateId?: string;
+    mode?: 'replace' | 'merge';
+    mergeSummary?: {
+      addedObjects: number;
+      removedObjects: number;
+      updatedObjects: number;
+      preservedCustomizations: number;
+      addedPages: number;
+      removedPages: number;
+    };
+  } | null>(null);
+  const [reviewUpdateOpen, setReviewUpdateOpen] = useState(false);
+  const [applyingTemplateUpdate, setApplyingTemplateUpdate] = useState(false);
+  const dismissedTemplateVersionRef = useRef<number | null>(null);
+  const notifiedCustomizedVersionRef = useRef<number | null>(null);
+  const isSyncingTemplateRef = useRef(false);
+  const syncInFlightRef = useRef(false);
+  const uploadTrackerRef = useRef<ImageUploadTracker | null>(null);
+  if (!uploadTrackerRef.current) {
+    uploadTrackerRef.current = new ImageUploadTracker();
+  }
+  useEffect(() => () => uploadTrackerRef.current?.dispose(), []);
+  useEffect(() => {
+    const tracker = uploadTrackerRef.current;
+    if (!tracker || !recoveryKey) return;
+    return tracker.subscribe((entries) => {
+      savePendingUploadMeta(recoveryKey, entries);
+    });
+  }, [recoveryKey]);
+  const activeTemplateVersionRef = useRef<number | undefined>(
+    project?.sourceTemplateVersionNumber ?? template?.publishedVersionNumber,
+  );
+  const activeTemplateVersionIdRef = useRef<string | undefined>(
+    project?.sourceTemplateVersionId ?? template?.publishedVersionId,
+  );
+  if (project?.sourceTemplateVersionNumber !== undefined) {
+    activeTemplateVersionRef.current = project.sourceTemplateVersionNumber;
+  } else if (template?.publishedVersionNumber !== undefined && activeTemplateVersionRef.current === undefined) {
+    activeTemplateVersionRef.current = template.publishedVersionNumber;
+  }
+  if (project?.sourceTemplateVersionId !== undefined) {
+    activeTemplateVersionIdRef.current = project.sourceTemplateVersionId;
+  } else if (template?.publishedVersionId !== undefined && activeTemplateVersionIdRef.current === undefined) {
+    activeTemplateVersionIdRef.current = template.publishedVersionId;
+  }
 
   const titleRef = useRef(title);
   titleRef.current = title;
@@ -226,6 +364,19 @@ export function ProjectEditor({
   templateIdRef.current = templateId;
   const recoveryKeyRef = useRef(recoveryKey);
   recoveryKeyRef.current = recoveryKey;
+
+  const prefetchDocumentAssets = useCallback(async (doc: NonNullable<typeof sourceDoc>) => {
+    const ids = collectAssetIds(doc).filter(
+      (id) => !assetMapRef.current.has(id) && !uploadedRef.current.has(id),
+    );
+    if (ids.length === 0) return;
+    const res = await api.post<{ data: Array<{ id: string; url: string }> }>('/assets/resolve', {
+      ids,
+    });
+    for (const asset of res.data.data ?? []) {
+      uploadedRef.current.set(asset.id, asset.url);
+    }
+  }, []);
 
   const {
     status: saveStatus,
@@ -248,10 +399,14 @@ export function ProjectEditor({
       if (!editor) throw new Error('Editor is not ready');
       editor.flushPendingCommit();
       const docSnapshot = editor.getDocument();
+      uploadTrackerRef.current?.markSavingDesign();
 
       if (!projectIdRef.current) {
         const created = await createMutation.mutateAsync({
           templateId: templateIdRef.current!,
+          ...(activeTemplateVersionIdRef.current
+            ? { sourceTemplateVersionId: activeTemplateVersionIdRef.current }
+            : {}),
           title: titleRef.current || undefined,
           clientRequestId: draftClientRequestIdRef.current,
           document: docSnapshot,
@@ -259,10 +414,18 @@ export function ProjectEditor({
         });
         projectIdRef.current = created.id;
         setProjectId(created.id);
-        window.history.replaceState(null, '', `/editor/${created.id}`);
+        window.history.replaceState(window.history.state, '', `/editor/${created.id}`);
+        recordEditorLifecycleEvent({
+          sessionId: editorSessionIdRef.current,
+          event: 'project_created',
+          route: `/editor/${created.id}`,
+          documentId: created.id,
+          serverRevision: created.revision ?? 0,
+        });
         if (manual) {
           toast.success('Saved — your design is now in My Designs');
         }
+        uploadTrackerRef.current?.markAllAttachedPersisted();
         return { revision: created.revision ?? 0, updatedAt: created.updatedAt };
       }
 
@@ -272,6 +435,7 @@ export function ProjectEditor({
         document: docSnapshot,
         ...(expectedRevision !== null ? { expectedRevision } : {}),
       });
+      uploadTrackerRef.current?.markAllAttachedPersisted();
       return { revision: saved.revision ?? 0, updatedAt: saved.updatedAt };
     },
     syncThumbnail: async ({ revision }) => {
@@ -297,9 +461,15 @@ export function ProjectEditor({
         savedAt: Date.now(),
         baseRevision: rev ?? project?.revision,
       });
+      if (uploadTrackerRef.current) {
+        savePendingUploadMeta(recoveryKeyRef.current, uploadTrackerRef.current.getAll());
+      }
     },
     onDraftClear: () => {
-      if (recoveryKeyRef.current) clearEditorRecoveryDraft(recoveryKeyRef.current);
+      if (recoveryKeyRef.current) {
+        clearEditorRecoveryDraft(recoveryKeyRef.current);
+        clearPendingUploadMeta(recoveryKeyRef.current);
+      }
     },
     onSuccessMessage: () => {
       if (projectIdRef.current) toast.success('Design saved');
@@ -307,6 +477,17 @@ export function ProjectEditor({
     onErrorMessage: (msg) => toast.error(msg),
     shouldSkipRetry: () => useAuthStore.getState().sessionExpired,
     shouldDeferAutosave: () => Boolean(editorRef.current?.isActivelyTransforming()),
+    hasPendingUploads: () =>
+      Boolean(
+        uploadTrackerRef.current?.hasPendingUploads() || editorRef.current?.hasPendingMediaUploads(),
+      ),
+    hasFailedUploads: () => Boolean(uploadTrackerRef.current?.hasFailedUploads()),
+    waitForPendingUploads: async () => {
+      await Promise.all([
+        uploadTrackerRef.current?.waitForPendingUploads() ?? Promise.resolve(),
+        editorRef.current?.waitForPendingMediaUploads() ?? Promise.resolve(),
+      ]);
+    },
     onVisibilityResume: async () => {
       await api.ensureFreshAccessToken().catch(() => undefined);
       if (!projectIdRef.current) return;
@@ -314,14 +495,23 @@ export function ProjectEditor({
       const latest = res.data;
       if (
         latest &&
+        !syncInFlightRef.current &&
         serverRevision !== null &&
         (latest.revision ?? 0) > serverRevision &&
         !hasUnsavedChanges &&
         editorRef.current
       ) {
-        await editorRef.current.replaceDocument(latest.document, { markDirty: false });
+        await prefetchDocumentAssets(latest.document);
+        isSyncingTemplateRef.current = true;
+        try {
+          await editorRef.current.replaceDocument(latest.document, { markDirty: false });
+        } finally {
+          isSyncingTemplateRef.current = false;
+        }
         setTitle(latest.title);
         syncServerRevision(latest.revision ?? 0, { forceReset: true, updatedAt: latest.updatedAt });
+        activeTemplateVersionRef.current = latest.sourceTemplateVersionNumber;
+        activeTemplateVersionIdRef.current = latest.sourceTemplateVersionId;
       }
     },
   });
@@ -334,8 +524,21 @@ export function ProjectEditor({
       syncServerRevision(project.revision ?? 0, { updatedAt: project.updatedAt });
     }
     if (recoveryDecision === 'restore') {
+      const hasUnresolvedMedia = sourceDoc.pages.some((p) =>
+        p.objects.some(
+          (o) =>
+            typeof o.assetId === 'string' &&
+            (o.assetId.startsWith('blob:') || o.assetId.startsWith('data:')),
+        ),
+      );
       markDirty();
-      toast.info('Restored unsaved changes from local recovery');
+      if (hasUnresolvedMedia) {
+        toast.warning(
+          'Restored local recovery draft — one or more images still need to be re-uploaded before saving.',
+        );
+      } else {
+        toast.info('Restored unsaved changes from local recovery — saving to server...');
+      }
     } else if (recoveryDecision === 'conflict' && recoveryKey) {
       clearEditorRecoveryDraft(recoveryKey);
       toast.warning('Newer server version detected; loaded latest saved design.');
@@ -350,6 +553,281 @@ export function ProjectEditor({
     syncServerRevision,
     markDirty,
   ]);
+
+  const applyLatestTemplateVersion = useCallback(
+    async (opts?: { expectedSourceVersionId?: string; expectedRevision?: number }) => {
+      const editor = editorRef.current;
+      if (!editor || syncInFlightRef.current) return;
+      syncInFlightRef.current = true;
+      setApplyingTemplateUpdate(true);
+      const toastId = toast.loading('New version available — Updating your template...');
+      try {
+        if (projectIdRef.current) {
+          if (templateUpdatePrompt?.mode === 'merge') {
+            const merged = await mergeProjectMutation.mutateAsync({
+              projectId: projectIdRef.current,
+              expectedRevision: opts?.expectedRevision ?? serverRevisionRef.current ?? undefined,
+            });
+            await prefetchDocumentAssets(merged.project.document);
+            isSyncingTemplateRef.current = true;
+            try {
+              await editor.replaceDocument(merged.project.document, { markDirty: false });
+            } finally {
+              isSyncingTemplateRef.current = false;
+            }
+            setTitle(merged.project.title);
+            syncServerRevision(merged.project.revision ?? 0, {
+              forceReset: true,
+              updatedAt: merged.project.updatedAt,
+            });
+            activeTemplateVersionRef.current = merged.project.sourceTemplateVersionNumber;
+            activeTemplateVersionIdRef.current = merged.project.sourceTemplateVersionId;
+            if (recoveryKeyRef.current) clearEditorRecoveryDraft(recoveryKeyRef.current);
+            toast.success(
+              `Applied template updates (preserved ${merged.summary.preservedCustomizations} customized item${merged.summary.preservedCustomizations === 1 ? '' : 's'})`,
+              { id: toastId },
+            );
+          } else {
+            const updated = await syncProjectMutation.mutateAsync({
+              projectId: projectIdRef.current,
+              expectedSourceVersionId: opts?.expectedSourceVersionId,
+              expectedRevision: opts?.expectedRevision,
+            });
+            await prefetchDocumentAssets(updated.document);
+            isSyncingTemplateRef.current = true;
+            try {
+              await editor.replaceDocument(updated.document, { markDirty: false });
+            } finally {
+              isSyncingTemplateRef.current = false;
+            }
+            setTitle(updated.title);
+            syncServerRevision(updated.revision ?? 0, {
+              forceReset: true,
+              updatedAt: updated.updatedAt,
+            });
+            activeTemplateVersionRef.current = updated.sourceTemplateVersionNumber;
+            activeTemplateVersionIdRef.current = updated.sourceTemplateVersionId;
+            if (recoveryKeyRef.current) clearEditorRecoveryDraft(recoveryKeyRef.current);
+            toast.success('Template updated successfully', { id: toastId });
+          }
+        } else if (templateIdRef.current) {
+          const res = await refetchTemplate();
+          const latestTpl = res.data;
+          if (latestTpl) {
+            await prefetchDocumentAssets(latestTpl.document);
+            isSyncingTemplateRef.current = true;
+            try {
+              await editor.replaceDocument(latestTpl.document, { markDirty: false });
+            } finally {
+              isSyncingTemplateRef.current = false;
+            }
+            activeTemplateVersionRef.current = latestTpl.publishedVersionNumber;
+            activeTemplateVersionIdRef.current = latestTpl.publishedVersionId;
+            if (recoveryKeyRef.current) clearEditorRecoveryDraft(recoveryKeyRef.current);
+            toast.success('Template updated successfully', { id: toastId });
+          } else {
+            toast.dismiss(toastId);
+          }
+        }
+        setTemplateUpdatePrompt(null);
+        setReviewUpdateOpen(false);
+      } catch (err) {
+        toast.error(apiErrorMessage(err), { id: toastId });
+      } finally {
+        syncInFlightRef.current = false;
+        setApplyingTemplateUpdate(false);
+      }
+    },
+    [syncProjectMutation, mergeProjectMutation, templateUpdatePrompt?.mode, syncServerRevision, refetchTemplate, prefetchDocumentAssets],
+  );
+
+  const hasUnsavedChangesRef = useRef(hasUnsavedChanges);
+  hasUnsavedChangesRef.current = hasUnsavedChanges;
+  const saveStatusRef = useRef(saveStatus);
+  saveStatusRef.current = saveStatus;
+  const serverRevisionRef = useRef(serverRevision);
+  serverRevisionRef.current = serverRevision;
+  const applyLatestTemplateVersionRef = useRef(applyLatestTemplateVersion);
+  applyLatestTemplateVersionRef.current = applyLatestTemplateVersion;
+
+  useEffect(() => {
+    if (!ready || sessionExpired) return;
+    let cancelled = false;
+
+    const checkForTemplateUpdate = async () => {
+      if (cancelled || document.visibilityState !== 'visible') return;
+      if (syncInFlightRef.current || saveStatusRef.current === 'saving') return;
+      if (editorRef.current?.isActivelyTransforming()) return;
+
+      try {
+        if (projectIdRef.current) {
+          const res = await api.get<{
+            data: {
+              state: 'untouched' | 'customized' | 'legacy';
+              projectRevision: number;
+              templateId: string;
+              isUserCustomized: boolean;
+              hasNewerTemplateVersion: boolean;
+              canAutoSync: boolean;
+              sourceTemplateVersionId?: string;
+              latestPublishedVersionId?: string;
+              latestPublishedVersionNumber: number;
+              latestPublishedAt?: string;
+              latestThumbnailUrl?: string;
+            };
+          }>(`/projects/${projectIdRef.current}/sync-status`);
+          const status = res.data.data;
+          if (cancelled || !status.hasNewerTemplateVersion) return;
+
+          // STATE C / D: Customized or legacy projects are NEVER overwritten automatically.
+          if (status.state === 'customized' || status.state === 'legacy' || status.isUserCustomized) {
+            if (notifiedCustomizedVersionRef.current !== status.latestPublishedVersionNumber) {
+              notifiedCustomizedVersionRef.current = status.latestPublishedVersionNumber;
+              const canSafeMerge = status.state === 'customized' && !hasUnsavedChangesRef.current;
+              toast.info(
+                `New base template v${status.latestPublishedVersionNumber} is available — your personal design remains unchanged.`,
+                {
+                  action: canSafeMerge
+                    ? {
+                        label: 'Review & Apply Updates',
+                        onClick: async () => {
+                          try {
+                            const previewRes = await api.get<{
+                              data: {
+                                latestPublishedVersionNumber: number;
+                                summary: {
+                                  addedObjects: number;
+                                  removedObjects: number;
+                                  updatedObjects: number;
+                                  preservedCustomizations: number;
+                                  addedPages: number;
+                                  removedPages: number;
+                                };
+                              };
+                            }>(`/projects/${projectIdRef.current}/merge-preview`);
+                            setTemplateUpdatePrompt({
+                              versionNumber: previewRes.data.data.latestPublishedVersionNumber,
+                              versionId: status.latestPublishedVersionId,
+                              publishedAt: status.latestPublishedAt,
+                              thumbnailUrl: status.latestThumbnailUrl,
+                              templateId: status.templateId,
+                              mode: 'merge',
+                              mergeSummary: previewRes.data.data.summary,
+                            });
+                            setReviewUpdateOpen(true);
+                          } catch (err) {
+                            toast.error(apiErrorMessage(err));
+                          }
+                        },
+                      }
+                    : {
+                        label: 'New Copy',
+                        onClick: () => window.open(`/design/${status.templateId}`, '_blank', 'noopener'),
+                      },
+                },
+              );
+            }
+            return;
+          }
+
+          // STATE A: Untouched & clean -> automatic synchronization without page reload.
+          if (
+            status.state === 'untouched' &&
+            status.canAutoSync &&
+            !hasUnsavedChangesRef.current &&
+            saveStatusRef.current === 'saved'
+          ) {
+            await applyLatestTemplateVersionRef.current({
+              expectedSourceVersionId: status.sourceTemplateVersionId,
+              expectedRevision: status.projectRevision,
+            });
+            return;
+          }
+
+          // STATE B: Dirty / Unsaved -> preserve live canvas & queue, offer review.
+          if (
+            status.canAutoSync &&
+            dismissedTemplateVersionRef.current !== status.latestPublishedVersionNumber
+          ) {
+            if (recoveryKeyRef.current && editorRef.current) {
+              void saveEditorRecoveryDraft(recoveryKeyRef.current, {
+                documentId: projectIdRef.current,
+                documentType: 'project',
+                title: titleRef.current,
+                document: editorRef.current.getDocument(),
+                baseRevision: serverRevisionRef.current ?? 0,
+                savedAt: Date.now(),
+              });
+            }
+            setTemplateUpdatePrompt({
+              versionNumber: status.latestPublishedVersionNumber,
+              versionId: status.latestPublishedVersionId,
+              publishedAt: status.latestPublishedAt,
+              thumbnailUrl: status.latestThumbnailUrl,
+              templateId: status.templateId,
+            });
+          }
+        } else if (templateIdRef.current) {
+          const res = await api.get<{
+            data: {
+              templateId: string;
+              publishedVersionId?: string;
+              publishedVersionNumber: number;
+              publishedAt?: string;
+              thumbnailUrl?: string;
+            };
+          }>(`/templates/${templateIdRef.current}/published-version`);
+          const info = res.data.data;
+          const latestVer = info.publishedVersionNumber;
+          const currentVer = activeTemplateVersionRef.current ?? 1;
+          if (cancelled || latestVer <= currentVer) return;
+
+          if (!hasUnsavedChangesRef.current && saveStatusRef.current === 'saved') {
+            await applyLatestTemplateVersionRef.current();
+          } else if (dismissedTemplateVersionRef.current !== latestVer) {
+            if (recoveryKeyRef.current && editorRef.current) {
+              void saveEditorRecoveryDraft(recoveryKeyRef.current, {
+                documentId: templateIdRef.current,
+                documentType: 'template',
+                title: titleRef.current,
+                document: editorRef.current.getDocument(),
+                baseRevision: 0,
+                savedAt: Date.now(),
+              });
+            }
+            setTemplateUpdatePrompt({
+              versionNumber: latestVer,
+              versionId: info.publishedVersionId,
+              publishedAt: info.publishedAt,
+              thumbnailUrl: info.thumbnailUrl,
+              templateId: info.templateId,
+            });
+          }
+        }
+      } catch {
+        // Silent background check; resumes automatically on next poll, focus, or reconnect.
+      }
+    };
+
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') void checkForTemplateUpdate();
+    };
+    const onOnline = () => void checkForTemplateUpdate();
+
+    const timer = window.setInterval(() => {
+      void checkForTemplateUpdate();
+    }, 20000);
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    window.addEventListener('online', onOnline);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [ready, sessionExpired]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -411,17 +889,48 @@ export function ProjectEditor({
   async function openPreview() {
     const editor = editorRef.current;
     if (!editor) return;
-    const document = editor.getDocument();
-    const exporter = new ExportService(resolveAsset, fetchImageBlob);
-    
-    setPreviewUrls([]);
-    setPreviewFlipped(false);
+    editor.flushPendingCommit();
+    const doc = editor.getDocument();
+    const activePageId = editor.getActivePageId();
+    const pair = resolvePreviewPair(doc.pages, activePageId);
+    if (!pair) return;
+
+    const reqId = ++previewSessionRef.current;
+    setPreviewPair(pair);
+    setPreviewInitialUrl(null);
+    setPreviewPairedUrl(null);
+    setPreviewLoading(true);
     setPreviewOpen(true);
-    
-    const urls = await Promise.all(
-      document.pages.map((_, i) => exporter.preview(document, i))
-    );
-    setPreviewUrls(urls);
+
+    try {
+      const exporter = new ExportService(resolveAsset, fetchImageBlob);
+      const initialIndex = doc.pages.findIndex((p) => p.id === pair.initialPageId);
+      const pairedIndex = pair.pairedPageId
+        ? doc.pages.findIndex((p) => p.id === pair.pairedPageId)
+        : -1;
+      const [initialUrl, pairedUrl] = await Promise.all([
+        initialIndex >= 0 ? exporter.preview(doc, initialIndex) : Promise.resolve(null),
+        pairedIndex >= 0 ? exporter.preview(doc, pairedIndex) : Promise.resolve(null),
+      ]);
+      if (previewSessionRef.current !== reqId) return;
+      setPreviewInitialUrl(initialUrl);
+      setPreviewPairedUrl(pairedUrl);
+    } finally {
+      if (previewSessionRef.current === reqId) {
+        setPreviewLoading(false);
+      }
+    }
+  }
+
+  function handlePreviewOpenChange(nextOpen: boolean) {
+    setPreviewOpen(nextOpen);
+    if (!nextOpen) {
+      previewSessionRef.current += 1;
+      setPreviewPair(null);
+      setPreviewInitialUrl(null);
+      setPreviewPairedUrl(null);
+      setPreviewLoading(false);
+    }
   }
 
   async function download(format: ExportFormat, scale?: number) {
@@ -455,8 +964,41 @@ export function ProjectEditor({
     [markDirty],
   );
 
+  const handleRenameTitle = useCallback(
+    async (nextTitle: string) => {
+      const trimmed = nextTitle.trim();
+      if (!trimmed) return;
+      if (!projectIdRef.current) {
+        setTitle(trimmed);
+        titleRef.current = trimmed;
+        markDirty();
+        toast.success('Design name updated');
+        return;
+      }
+      try {
+        const updated = await renameMutation.mutateAsync({
+          projectId: projectIdRef.current,
+          title: trimmed,
+          ...(serverRevision !== null ? { expectedRevision: serverRevision } : {}),
+        });
+        setTitle(updated.title);
+        titleRef.current = updated.title;
+        syncServerRevision(updated.revision ?? 0, {
+          forceReset: true,
+          updatedAt: updated.updatedAt,
+        });
+        toast.success('Design renamed');
+      } catch (err) {
+        toast.error(apiErrorMessage(err));
+        throw err;
+      }
+    },
+    [markDirty, renameMutation, serverRevision, syncServerRevision],
+  );
+
   const handleDocumentChange = useCallback(
     (seq?: number) => {
+      if (isSyncingTemplateRef.current) return;
       markDirty(seq);
     },
     [markDirty],
@@ -491,8 +1033,18 @@ export function ProjectEditor({
 
   const placeholderBrowser = useMemo(
     () => ({
-      uploadReplacement: async (file: File) => {
-        const assets = await uploadReplacementMutation.mutateAsync(file);
+      uploadReplacement: async (
+        file: File,
+        options?: {
+          operationId?: string;
+          onProgress?: (loadedBytes: number, totalBytes?: number) => void;
+        },
+      ) => {
+        const assets = await uploadReplacementMutation.mutateAsync({
+          file,
+          operationId: options?.operationId,
+          onProgress: options?.onProgress,
+        });
         for (const asset of assets) uploadedRef.current.set(asset.id, asset.url);
         const first = assets[0]!;
         if (assets.length > 1) {
@@ -502,6 +1054,7 @@ export function ProjectEditor({
       },
       uploading: uploadReplacementMutation.isPending,
       getGalleryAsset: (id: string) => galleryMapRef.current.get(id),
+      uploadTracker: uploadTrackerRef.current ?? undefined,
     }),
     [uploadReplacementMutation],
   );
@@ -526,11 +1079,16 @@ export function ProjectEditor({
 
   return (
     <>
+      <RoohaeErrorBoundary
+        scope="Design Editor"
+        preserveWorkMessage="Your design and local recovery draft are preserved. Retry rendering the workspace without losing your edits."
+      >
       <EditorWorkspace
         mode="user"
         document={sourceDoc}
         title={title}
         onTitleChange={handleTitleChange}
+        onRenameTitle={handleRenameTitle}
         onBack={() => void handleBack()}
         resolveAsset={resolveAsset}
         fetchImageBlob={fetchImageBlob}
@@ -641,67 +1199,17 @@ export function ProjectEditor({
           </>
         }
       />
+      </RoohaeErrorBoundary>
 
-      <Dialog open={previewOpen} onOpenChange={setPreviewOpen}>
-        <DialogContent 
-          title="Preview" 
-          className="max-w-4xl bg-[#F8F4EF]"
-          style={{
-            backgroundImage: 'radial-gradient(#D6CFC4 1px, transparent 1px)',
-            backgroundSize: '24px 24px'
-          }}
-        >
-          <div className="flex flex-col items-center justify-center min-h-[50vh]">
-            {previewUrls.length > 0 && (
-              <div 
-                className="relative w-full max-w-2xl h-[65vh] [perspective:2000px] group cursor-pointer"
-                onClick={() => previewUrls.length > 1 && setPreviewFlipped(f => !f)}
-              >
-                <div 
-                  className={`relative w-full h-full transition-transform duration-700 [transform-style:preserve-3d] ${previewFlipped ? '[transform:rotateY(180deg)]' : ''}`}
-                >
-                  {/* Front */}
-                  <div className="absolute inset-0 [backface-visibility:hidden] flex items-center justify-center">
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img 
-                      src={previewUrls[0]}
-                      alt="Front preview"
-                      className="max-w-full max-h-full object-contain shadow-2xl rounded-sm ring-1 ring-slate-900/5 bg-white" 
-                    />
-                  </div>
-                  {/* Back */}
-                  {previewUrls.length > 1 && (
-                    <div className="absolute inset-0 [backface-visibility:hidden] [transform:rotateY(180deg)] flex items-center justify-center">
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img 
-                        src={previewUrls[1]}
-                        alt="Back preview"
-                        className="max-w-full max-h-full object-contain shadow-2xl rounded-sm ring-1 ring-slate-900/5 bg-white" 
-                      />
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-            
-            {previewUrls.length > 1 && (
-              <div className="mt-6 flex items-center gap-3">
-                <Button 
-                  variant="outline" 
-                  onClick={() => setPreviewFlipped(f => !f)}
-                  className="rounded-full shadow-sm"
-                >
-                  <RefreshCw className="h-4 w-4" />
-                  Flip Card
-                </Button>
-                <span className="text-sm text-slate-500">
-                  {previewFlipped ? 'Back' : 'Front'} Page
-                </span>
-              </div>
-            )}
-          </div>
-        </DialogContent>
-      </Dialog>
+      <PreviewCardDialog
+        open={previewOpen}
+        onOpenChange={handlePreviewOpenChange}
+        pair={previewPair}
+        initialImageUrl={previewInitialUrl}
+        pairedImageUrl={previewPairedUrl}
+        loading={previewLoading}
+        onFlip={() => setPreviewPair((prev) => (prev ? togglePreviewFlip(prev) : prev))}
+      />
 
       <SessionRecoveryDialog
         open={sessionExpired && Boolean(user?.email)}
@@ -723,6 +1231,101 @@ export function ProjectEditor({
         onReloadLatest={() => void handleReloadLatest()}
         onOverwriteMine={() => void handleOverwriteMine()}
       />
+
+      <RoohaeConfirmDialog
+        open={Boolean(templateUpdatePrompt) && !reviewUpdateOpen}
+        onOpenChange={(next) => {
+          if (!next && templateUpdatePrompt) {
+            dismissedTemplateVersionRef.current = templateUpdatePrompt.versionNumber;
+            setTemplateUpdatePrompt(null);
+          }
+        }}
+        title="New template version available"
+        description="The design team has published an updated version. Your current work has been protected and will not be replaced automatically."
+        confirmLabel="Review New Version"
+        cancelLabel="Continue Editing"
+        tone="default"
+        loading={applyingTemplateUpdate}
+        onConfirm={() => {
+          setReviewUpdateOpen(true);
+        }}
+      />
+
+      <Dialog
+        open={reviewUpdateOpen && Boolean(templateUpdatePrompt)}
+        onOpenChange={(next) => {
+          if (!next) setReviewUpdateOpen(false);
+        }}
+      >
+        <DialogContent
+          title={
+            templateUpdatePrompt
+              ? `Review Template Version ${templateUpdatePrompt.versionNumber}`
+              : 'Review New Version'
+          }
+          description={
+            templateUpdatePrompt?.mode === 'merge'
+              ? 'Safe merge applies non-conflicting template updates while preserving your personal customizations.'
+              : templateUpdatePrompt?.publishedAt
+                ? `Published ${new Date(templateUpdatePrompt.publishedAt).toLocaleString()}. Switching replaces your unsaved local draft.`
+                : 'Switching replaces your unsaved local draft with the latest published template.'
+          }
+          className="max-w-lg"
+        >
+          <div className="space-y-4">
+            {templateUpdatePrompt?.mode === 'merge' && templateUpdatePrompt.mergeSummary ? (
+              <div className="rounded-xl border border-[#E7E0D3] bg-[#F8F6F0] p-3 text-xs text-[#3C352E] space-y-1">
+                <p className="font-semibold">Safe Merge Summary</p>
+                <p>
+                  Added: {templateUpdatePrompt.mergeSummary.addedObjects} · Removed unchanged:{' '}
+                  {templateUpdatePrompt.mergeSummary.removedObjects} · Updated:{' '}
+                  {templateUpdatePrompt.mergeSummary.updatedObjects}
+                </p>
+                <p className="text-[#5C5349]">
+                  Preserved personal edits: {templateUpdatePrompt.mergeSummary.preservedCustomizations}
+                </p>
+              </div>
+            ) : null}
+            {templateUpdatePrompt?.thumbnailUrl ? (
+              <div className="flex items-center justify-center rounded-2xl border border-[#E7E0D3] bg-[#F8F6F0] p-4">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={templateUpdatePrompt.thumbnailUrl}
+                  alt={`Template Version ${templateUpdatePrompt.versionNumber}`}
+                  className="max-h-64 max-w-full rounded-lg object-contain shadow-sm bg-white"
+                />
+              </div>
+            ) : null}
+
+            <div className="flex flex-col-reverse gap-2 border-t border-[#E7E0D3]/70 pt-4 sm:flex-row sm:items-center sm:justify-end">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  if (templateUpdatePrompt) {
+                    dismissedTemplateVersionRef.current = templateUpdatePrompt.versionNumber;
+                  }
+                  setReviewUpdateOpen(false);
+                  setTemplateUpdatePrompt(null);
+                }}
+              >
+                Continue Editing
+              </Button>
+              <Button
+                type="button"
+                loading={applyingTemplateUpdate}
+                onClick={() => void applyLatestTemplateVersion()}
+              >
+                {templateUpdatePrompt?.mode === 'merge'
+                  ? `Apply Safe Updates (v${templateUpdatePrompt.versionNumber})`
+                  : templateUpdatePrompt
+                    ? `Switch to Version ${templateUpdatePrompt.versionNumber}`
+                    : 'Switch to Latest'}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
     </>
   );
 }

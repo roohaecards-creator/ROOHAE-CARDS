@@ -55,7 +55,14 @@ export const syncTemplateThumbnailSchema = z.object({
   thumbnail: z.string().min(1),
 });
 
+export const publishTemplateSchema = z.object({
+  thumbnail: z.string().optional(),
+  expectedDraftRevision: z.number().int().min(0).optional(),
+  idempotencyKey: z.string().min(4).max(120).optional(),
+});
+
 export type CreateTemplateInput = z.infer<typeof createTemplateSchema>;
 export type UpdateTemplateInput = z.infer<typeof updateTemplateSchema>;
 export type SyncTemplateThumbnailInput = z.infer<typeof syncTemplateThumbnailSchema>;
+export type PublishTemplateInput = z.infer<typeof publishTemplateSchema>;
 

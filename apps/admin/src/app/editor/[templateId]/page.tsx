@@ -18,9 +18,16 @@
 
 import { use, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { Download, Globe2, RefreshCw, Save } from 'lucide-react';
+import { Download, Globe2, History, Save } from 'lucide-react';
 import { toast } from 'sonner';
-import { ExportService, loadFonts, type RoohaeEditor } from '@roohae/editor-sdk';
+import {
+  ExportService,
+  loadFonts,
+  resolvePreviewPair,
+  togglePreviewFlip,
+  type PreviewPairState,
+  type RoohaeEditor,
+} from '@roohae/editor-sdk';
 import {
   apiErrorMessage,
   Badge,
@@ -37,10 +44,13 @@ import {
   EditorWorkspace,
   evaluateRecoveryDraft,
   loadBestRecoveryDraft,
+  PreviewCardDialog,
   resolveGridFsAssetUrl,
+  RoohaeConfirmDialog,
   SaveConflictDialog,
   saveEditorRecoveryDraft,
   SessionRecoveryDialog,
+  TemplateVersionHistoryDialog,
   type EditorRecoveryDraft,
   useEditorSaveManager,
   useSessionKeepAlive,
@@ -57,11 +67,14 @@ import {
 import {
   useFonts,
   useInfiniteAssets,
+  usePublishTemplateVersion,
   useResolveAssets,
+  useRollbackTemplateVersion,
   useSaveTemplate,
   useSetTemplateStatus,
   useSyncTemplateThumbnail,
   useTemplate,
+  useTemplateVersions,
   useUploadAssets,
   useUploadGeneratedAsset,
 } from '@/lib/queries';
@@ -96,6 +109,11 @@ export default function TemplateEditorPage({
   const saveMutation = useSaveTemplate(templateId);
   const syncThumbnailMutation = useSyncTemplateThumbnail(templateId);
   const statusMutation = useSetTemplateStatus();
+  const publishVersionMutation = usePublishTemplateVersion(templateId);
+  const rollbackMutation = useRollbackTemplateVersion(templateId);
+  const [publishConfirmOpen, setPublishConfirmOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const { data: versions = [], isLoading: versionsLoading, refetch: refetchVersions } = useTemplateVersions(templateId, historyOpen);
 
   // Assets referenced by the document may be outside the browsed pages —
   // resolve them explicitly so every image always loads.
@@ -162,8 +180,11 @@ export default function TemplateEditorPage({
   }
   const activeDocument = initialDocumentRef.current;
   const [previewOpen, setPreviewOpen] = useState(false);
-  const [previewUrls, setPreviewUrls] = useState<string[]>([]);
-  const [previewFlipped, setPreviewFlipped] = useState(false);
+  const [previewPair, setPreviewPair] = useState<PreviewPairState | null>(null);
+  const [previewInitialUrl, setPreviewInitialUrl] = useState<string | null>(null);
+  const [previewPairedUrl, setPreviewPairedUrl] = useState<string | null>(null);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const previewSessionRef = useRef(0);
   const [exporting, setExporting] = useState(false);
   const [resolvingConflict, setResolvingConflict] = useState(false);
   const [title, setTitle] = useState('');
@@ -227,6 +248,8 @@ export default function TemplateEditorPage({
     onErrorMessage: (msg) => toast.error(msg),
     shouldSkipRetry: () => useAuthStore.getState().sessionExpired,
     shouldDeferAutosave: () => Boolean(editorRef.current?.isActivelyTransforming()),
+    hasPendingUploads: () => Boolean(editorRef.current?.hasPendingMediaUploads()),
+    waitForPendingUploads: () => editorRef.current?.waitForPendingMediaUploads() ?? Promise.resolve(),
     onVisibilityResume: async () => {
       await api.ensureFreshAccessToken().catch(() => undefined);
       const res = await refetch();
@@ -376,13 +399,28 @@ export default function TemplateEditorPage({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [saveNow]);
 
-  async function publish() {
+  async function publishNewChanges() {
     const ok = await saveNow({ manual: true, withThumbnail: true });
     if (!ok) return;
-    statusMutation.mutate({
-      id: templateId,
-      status: template?.status === 'published' ? 'draft' : 'published',
+    const result = await publishVersionMutation.mutateAsync({
+      thumbnail: editorRef.current?.getThumbnail(),
     });
+    setPublishConfirmOpen(false);
+    await refetch();
+    toast.success(`Published Version ${result.version.versionNumber} · All changes published`);
+  }
+
+  async function publish() {
+    if (template?.status === 'published') {
+      const ok = await saveNow({ manual: true, withThumbnail: true });
+      if (!ok) return;
+      statusMutation.mutate({
+        id: templateId,
+        status: 'draft',
+      });
+      return;
+    }
+    await publishNewChanges();
   }
 
   async function handleBack() {
@@ -432,17 +470,48 @@ export default function TemplateEditorPage({
   async function openPreview() {
     const editor = editorRef.current;
     if (!editor) return;
-    const document = editor.getDocument();
-    const exporter = new ExportService(resolveAsset, fetchImageBlob);
-    
-    setPreviewUrls([]);
-    setPreviewFlipped(false);
+    editor.flushPendingCommit();
+    const doc = editor.getDocument();
+    const activePageId = editor.getActivePageId();
+    const pair = resolvePreviewPair(doc.pages, activePageId);
+    if (!pair) return;
+
+    const reqId = ++previewSessionRef.current;
+    setPreviewPair(pair);
+    setPreviewInitialUrl(null);
+    setPreviewPairedUrl(null);
+    setPreviewLoading(true);
     setPreviewOpen(true);
-    
-    const urls = await Promise.all(
-      document.pages.map((_, i) => exporter.preview(document, i))
-    );
-    setPreviewUrls(urls);
+
+    try {
+      const exporter = new ExportService(resolveAsset, fetchImageBlob);
+      const initialIndex = doc.pages.findIndex((p) => p.id === pair.initialPageId);
+      const pairedIndex = pair.pairedPageId
+        ? doc.pages.findIndex((p) => p.id === pair.pairedPageId)
+        : -1;
+      const [initialUrl, pairedUrl] = await Promise.all([
+        initialIndex >= 0 ? exporter.preview(doc, initialIndex) : Promise.resolve(null),
+        pairedIndex >= 0 ? exporter.preview(doc, pairedIndex) : Promise.resolve(null),
+      ]);
+      if (previewSessionRef.current !== reqId) return;
+      setPreviewInitialUrl(initialUrl);
+      setPreviewPairedUrl(pairedUrl);
+    } finally {
+      if (previewSessionRef.current === reqId) {
+        setPreviewLoading(false);
+      }
+    }
+  }
+
+  function handlePreviewOpenChange(nextOpen: boolean) {
+    setPreviewOpen(nextOpen);
+    if (!nextOpen) {
+      previewSessionRef.current += 1;
+      setPreviewPair(null);
+      setPreviewInitialUrl(null);
+      setPreviewPairedUrl(null);
+      setPreviewLoading(false);
+    }
   }
 
   async function download(format: ExportFormat, scale?: number) {
@@ -504,9 +573,19 @@ export default function TemplateEditorPage({
       onPreview={() => void openPreview()}
       topBarActions={
         <>
-          <Badge variant={template.status === 'published' ? 'success' : 'warning'} className="shrink-0 capitalize">
-            {template.status}
-          </Badge>
+          {template.status === 'published' && (template.hasUnpublishedChanges || hasUnsavedChanges) ? (
+            <Badge variant="warning" className="shrink-0">
+              Unpublished changes
+            </Badge>
+          ) : template.status === 'published' ? (
+            <Badge variant="success" className="shrink-0">
+              Published · v{template.publishedVersionNumber ?? 1}
+            </Badge>
+          ) : (
+            <Badge variant="warning" className="shrink-0 capitalize">
+              {template.status}
+            </Badge>
+          )}
           <Button
             size="sm"
             variant={hasUnsavedChanges || saveStatus === 'error' ? 'primary' : 'outline'}
@@ -597,7 +676,30 @@ export default function TemplateEditorPage({
            */ }
           <Button
             size="sm"
-            loading={statusMutation.isPending}
+            variant="outline"
+            className="shrink-0"
+            onClick={() => {
+              setHistoryOpen(true);
+              void refetchVersions();
+            }}
+          >
+            <History className="h-4 w-4" /> History
+          </Button>
+          {template.status === 'published' && (template.hasUnpublishedChanges || hasUnsavedChanges) && (
+            <Button
+              size="sm"
+              loading={publishVersionMutation.isPending}
+              className="shrink-0"
+              onClick={() => setPublishConfirmOpen(true)}
+            >
+              <Globe2 className="h-4 w-4" />
+              Publish New Changes
+            </Button>
+          )}
+          <Button
+            size="sm"
+            variant={template.status === 'published' ? 'outline' : 'primary'}
+            loading={statusMutation.isPending || publishVersionMutation.isPending}
             className="shrink-0"
             onClick={() => void publish()}
           >
@@ -607,66 +709,15 @@ export default function TemplateEditorPage({
         </>
       }
     />
-    <Dialog open={previewOpen} onOpenChange={setPreviewOpen}>
-      <DialogContent 
-        title="Preview" 
-        className="max-w-4xl bg-[#F8F4EF]"
-        style={{
-          backgroundImage: 'radial-gradient(#D6CFC4 1px, transparent 1px)',
-          backgroundSize: '24px 24px'
-        }}
-      >
-        <div className="flex flex-col items-center justify-center min-h-[50vh]">
-          {previewUrls.length > 0 && (
-            <div 
-              className="relative w-full max-w-2xl h-[65vh] [perspective:2000px] group cursor-pointer"
-              onClick={() => previewUrls.length > 1 && setPreviewFlipped(f => !f)}
-            >
-              <div 
-                className={`relative w-full h-full transition-transform duration-700 [transform-style:preserve-3d] ${previewFlipped ? '[transform:rotateY(180deg)]' : ''}`}
-              >
-                {/* Front */}
-                <div className="absolute inset-0 [backface-visibility:hidden] flex items-center justify-center">
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img 
-                    src={previewUrls[0]}
-                    alt="Front preview"
-                    className="max-w-full max-h-full object-contain shadow-2xl rounded-sm ring-1 ring-slate-900/5 bg-white" 
-                  />
-                </div>
-                {/* Back */}
-                {previewUrls.length > 1 && (
-                  <div className="absolute inset-0 [backface-visibility:hidden] [transform:rotateY(180deg)] flex items-center justify-center">
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img 
-                      src={previewUrls[1]}
-                      alt="Back preview"
-                      className="max-w-full max-h-full object-contain shadow-2xl rounded-sm ring-1 ring-slate-900/5 bg-white" 
-                    />
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-          
-          {previewUrls.length > 1 && (
-            <div className="mt-6 flex items-center gap-3">
-              <Button 
-                variant="outline" 
-                onClick={() => setPreviewFlipped(f => !f)}
-                className="rounded-full shadow-sm"
-              >
-                <RefreshCw className="h-4 w-4" />
-                Flip Card
-              </Button>
-              <span className="text-sm text-slate-500">
-                {previewFlipped ? 'Back' : 'Front'} Page
-              </span>
-            </div>
-          )}
-        </div>
-      </DialogContent>
-    </Dialog>
+    <PreviewCardDialog
+      open={previewOpen}
+      onOpenChange={handlePreviewOpenChange}
+      pair={previewPair}
+      initialImageUrl={previewInitialUrl}
+      pairedImageUrl={previewPairedUrl}
+      loading={previewLoading}
+      onFlip={() => setPreviewPair((prev) => (prev ? togglePreviewFlip(prev) : prev))}
+    />
 
     <SessionRecoveryDialog
       open={sessionExpired && Boolean(user?.email)}
@@ -687,6 +738,36 @@ export default function TemplateEditorPage({
       busy={resolvingConflict}
       onReloadLatest={() => void handleReloadLatest()}
       onOverwriteMine={() => void handleOverwriteMine()}
+    />
+    <RoohaeConfirmDialog
+      open={publishConfirmOpen}
+      onOpenChange={setPublishConfirmOpen}
+      title="Publish new template changes?"
+      description="This will make the latest template version available to users who are still using the unmodified original. Saved personal designs will remain unchanged."
+      confirmLabel="Publish New Changes"
+      tone="default"
+      loading={publishVersionMutation.isPending || saveStatus === 'saving'}
+      onConfirm={() => void publishNewChanges()}
+    />
+    <TemplateVersionHistoryDialog
+      open={historyOpen}
+      onOpenChange={setHistoryOpen}
+      templateTitle={title}
+      versions={versions}
+      loading={versionsLoading}
+      restoring={rollbackMutation.isPending}
+      onRestoreVersion={async (versionId) => {
+        const result = await rollbackMutation.mutateAsync(versionId);
+        if (editorRef.current && result.template.document) {
+          await editorRef.current.replaceDocument(result.template.document, { markDirty: false });
+          syncServerRevision(result.template.revision ?? 0, {
+            forceReset: true,
+            updatedAt: result.template.updatedAt,
+          });
+        }
+        await refetchVersions();
+        toast.success(`Restored as Version ${result.version.versionNumber}`);
+      }}
     />
     </>
   );

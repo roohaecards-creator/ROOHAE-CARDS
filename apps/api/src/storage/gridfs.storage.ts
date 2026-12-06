@@ -30,8 +30,8 @@ import type {
 } from './storage.provider';
 
 export const GRIDFS_BUCKET_NAME = 'roohaeImages';
-/** 255 KiB GridFS chunks (MongoDB recommended chunk size well under 16 MiB doc cap). */
-export const GRIDFS_CHUNK_SIZE_BYTES = 255 * 1024;
+/** 1 MiB GridFS chunks (reduces WAN round-trips to MongoDB Atlas while staying well under 16 MiB doc cap). */
+export const GRIDFS_CHUNK_SIZE_BYTES = 1024 * 1024;
 
 type RawGridFsDoc = {
   _id: mongo.ObjectId;

@@ -312,11 +312,48 @@ export function resolveGridFsAssetUrl(
  * Build an authenticated binary image fetcher backed by the shared Axios client
  * (Bearer auth + single-flight refresh -> Blob) with explicit GridFS error messages.
  */
+interface ImageClientCache {
+  lru: Map<string, Blob>;
+  totalBytes: number;
+  inFlight: Map<string, Promise<Blob>>;
+}
+
+const IMAGE_CACHE_MAX_ENTRIES = 80;
+const IMAGE_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+const imageCacheByClient = new WeakMap<AxiosInstance, ImageClientCache>();
+
+function getClientImageCache(client: AxiosInstance): ImageClientCache {
+  let entry = imageCacheByClient.get(client);
+  if (!entry) {
+    entry = { lru: new Map(), totalBytes: 0, inFlight: new Map() };
+    imageCacheByClient.set(client, entry);
+  }
+  return entry;
+}
+
+function writeImageCache(cache: ImageClientCache, key: string, blob: Blob): void {
+  if (blob.size > 8 * 1024 * 1024) return;
+  const existing = cache.lru.get(key);
+  if (existing) {
+    cache.totalBytes -= existing.size;
+    cache.lru.delete(key);
+  }
+  cache.lru.set(key, blob);
+  cache.totalBytes += blob.size;
+  while (cache.lru.size > IMAGE_CACHE_MAX_ENTRIES || cache.totalBytes > IMAGE_CACHE_MAX_BYTES) {
+    const oldest = cache.lru.entries().next().value as [string, Blob] | undefined;
+    if (!oldest) break;
+    cache.lru.delete(oldest[0]);
+    cache.totalBytes -= oldest[1].size;
+  }
+}
+
 export function createAuthenticatedImageFetcher(
   client: AxiosInstance,
   apiBaseUrl: string,
 ): (url: string) => Promise<Blob> {
   const base = apiBaseUrl.replace(/\/+$/, '');
+  const cache = getClientImageCache(client);
 
   return async (inputUrl: string): Promise<Blob> => {
     const target = resolveGridFsAssetUrl(base, inputUrl);
@@ -336,59 +373,149 @@ export function createAuthenticatedImageFetcher(
       return blob;
     }
 
-    const isApiAsset =
-      target.startsWith(`${base}/api/v1/`) ||
-      target.startsWith(`${base}/uploads/`) ||
-      target.startsWith('/api/v1/');
-
-    if (!isApiAsset) {
-      const res = await fetch(target, { mode: 'cors', credentials: 'omit' });
-      if (!res.ok) {
-        throw new Error(`Failed to fetch external image (${res.status}).`);
-      }
-      const blob = await res.blob();
-      if (!blob || blob.size === 0) {
-        throw new Error('Image content is empty or invalid.');
-      }
-      return blob;
+    const cached = cache.lru.get(target);
+    if (cached) {
+      // Refresh LRU recency
+      cache.lru.delete(target);
+      cache.lru.set(target, cached);
+      return cached;
     }
 
+    const pending = cache.inFlight.get(target);
+    if (pending) return pending;
+
+    const loadPromise = (async (): Promise<Blob> => {
+      const isApiAsset =
+        target.startsWith(`${base}/api/v1/`) ||
+        target.startsWith(`${base}/uploads/`) ||
+        target.startsWith('/api/v1/');
+
+      if (!isApiAsset) {
+        const res = await fetch(target, { mode: 'cors', credentials: 'omit' });
+        if (!res.ok) {
+          throw new Error(`Failed to fetch external image (${res.status}).`);
+        }
+        const blob = await res.blob();
+        if (!blob || blob.size === 0) {
+          throw new Error('Image content is empty or invalid.');
+        }
+        writeImageCache(cache, target, blob);
+        return blob;
+      }
+
+      try {
+        const requestUrl = target.startsWith(`${base}/api/v1/`)
+          ? target.slice(`${base}/api/v1`.length)
+          : target;
+        const response = await client.get<ArrayBuffer>(requestUrl, {
+          responseType: 'arraybuffer',
+        });
+        const contentType =
+          String(response.headers?.['content-type'] ?? '').split(';')[0]?.trim() || 'image/png';
+        if (!contentType.startsWith('image/') && contentType !== 'application/octet-stream') {
+          throw new Error(`Invalid image content type received (${contentType}).`);
+        }
+        const blob = new Blob([response.data], { type: contentType });
+        if (blob.size === 0) {
+          throw new Error('GridFS returned empty image data.');
+        }
+        writeImageCache(cache, target, blob);
+        return blob;
+      } catch (err) {
+        if (axios.isAxiosError(err)) {
+          const status = err.response?.status;
+          if (status === 401) {
+            throw new Error(
+              'Authentication expired while loading image. Please sign in again and retry.',
+            );
+          }
+          if (status === 403) {
+            throw new Error('You do not have permission to access this private image asset.');
+          }
+          if (status === 404) {
+            throw new Error('Image asset or GridFS binary was not found.');
+          }
+          if (status === 503) {
+            throw new Error('Image storage is temporarily unavailable. Please try again.');
+          }
+          if (!err.response || err.code === 'ERR_NETWORK' || err.code === 'ECONNABORTED') {
+            throw new Error('Network or CORS failure while loading image from GridFS. Please retry.');
+          }
+        }
+        throw err instanceof Error ? err : new Error('Failed to load image from GridFS.');
+      }
+    })();
+
+    cache.inFlight.set(target, loadPromise);
     try {
-      const requestUrl = target.startsWith(`${base}/api/v1/`)
-        ? target.slice(`${base}/api/v1`.length)
-        : target;
-      const response = await client.get<ArrayBuffer>(requestUrl, {
-        responseType: 'arraybuffer',
-      });
-      const contentType = String(response.headers?.['content-type'] ?? '').split(';')[0]?.trim() || 'image/png';
-      if (!contentType.startsWith('image/') && contentType !== 'application/octet-stream') {
-        throw new Error(`Invalid image content type received (${contentType}).`);
-      }
-      const blob = new Blob([response.data], { type: contentType });
-      if (blob.size === 0) {
-        throw new Error('GridFS returned empty image data.');
-      }
-      return blob;
-    } catch (err) {
-      if (axios.isAxiosError(err)) {
-        const status = err.response?.status;
-        if (status === 401) {
-          throw new Error('Authentication expired while loading image. Please sign in again and retry.');
-        }
-        if (status === 403) {
-          throw new Error('You do not have permission to access this private image asset.');
-        }
-        if (status === 404) {
-          throw new Error('Image asset or GridFS binary was not found.');
-        }
-        if (status === 503) {
-          throw new Error('Image storage is temporarily unavailable. Please try again.');
-        }
-        if (!err.response || err.code === 'ERR_NETWORK' || err.code === 'ECONNABORTED') {
-          throw new Error('Network or CORS failure while loading image from GridFS. Please retry.');
-        }
-      }
-      throw err instanceof Error ? err : new Error('Failed to load image from GridFS.');
+      return await loadPromise;
+    } finally {
+      cache.inFlight.delete(target);
     }
   };
+}
+
+/**
+ * Adaptive upload deadline (90s base + 12s per MiB, capped at 180s) so multi-megabyte
+ * GridFS uploads over slower connections do not hit the 20s JSON API timeout.
+ */
+export function computeUploadTimeoutMs(sizeBytes?: number): number {
+  const mb = Math.max(0, Math.ceil((sizeBytes ?? 0) / (1024 * 1024)));
+  return Math.min(180_000, Math.max(90_000, 60_000 + mb * 12_000));
+}
+
+export type UploadErrorCategory = 'timeout' | 'network' | 'auth' | 'validation' | 'storage' | 'unknown';
+
+export function classifyUploadError(err: unknown): {
+  category: UploadErrorCategory;
+  message: string;
+} {
+  if (axios.isAxiosError(err)) {
+    const status = err.response?.status;
+    const serverMsg =
+      (err.response?.data as { error?: { message?: string }; message?: string } | undefined)?.error
+        ?.message ?? (err.response?.data as { message?: string } | undefined)?.message;
+
+    if (err.code === 'ECONNABORTED' || err.code === 'ETIMEDOUT' || /timeout/i.test(err.message)) {
+      return {
+        category: 'timeout',
+        message: 'Upload timed out before confirmation. Retry safely — no duplicate file will be created.',
+      };
+    }
+    if (!err.response || err.code === 'ERR_NETWORK') {
+      return {
+        category: 'network',
+        message: 'Network connection interrupted during upload. Check your connection and retry.',
+      };
+    }
+    if (status === 401 || status === 403) {
+      return {
+        category: 'auth',
+        message: serverMsg || 'Session expired while uploading. Sign in and retry.',
+      };
+    }
+    if (status === 400 || status === 413 || status === 422) {
+      return {
+        category: 'validation',
+        message: serverMsg || 'Image file rejected by validation.',
+      };
+    }
+    if (status === 503 || status === 500 || status === 502 || status === 504) {
+      return {
+        category: 'storage',
+        message: serverMsg || 'GridFS image storage is temporarily unavailable. Please retry.',
+      };
+    }
+    return { category: 'unknown', message: serverMsg || err.message || 'Upload failed' };
+  }
+  if (err instanceof Error) {
+    if (/timeout/i.test(err.message)) {
+      return {
+        category: 'timeout',
+        message: 'Upload timed out before confirmation. Retry safely — no duplicate file will be created.',
+      };
+    }
+    return { category: 'unknown', message: err.message };
+  }
+  return { category: 'unknown', message: 'Upload failed' };
 }

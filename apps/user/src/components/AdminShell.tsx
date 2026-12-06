@@ -15,7 +15,7 @@
 
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { useEffect, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import {
   FolderOpen,
   LayoutDashboard,
@@ -26,7 +26,6 @@ import {
   UploadCloud,
   UserRound,
   Search,
-  Bell,
 } from 'lucide-react';
 import {
   cn,
@@ -35,8 +34,8 @@ import {
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
+  RoohaeConfirmDialog,
   Skeleton,
-  Tip,
 } from '@roohae/ui';
 import { api, useAuthStore } from '@/lib/api';
 
@@ -52,6 +51,8 @@ export function AdminShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
   const { user, hydrated, clear } = useAuthStore();
+  const [logoutOpen, setLogoutOpen] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
 
   useEffect(() => {
     if (hydrated && (!user || user.role !== 'admin')) router.replace('/login');
@@ -111,9 +112,9 @@ export function AdminShell({ children }: { children: ReactNode }) {
       {/* Main Content Area */}
       <div className="flex flex-1 flex-col pl-72 min-h-0 overflow-hidden">
         {/* Top Header */}
-        <header className="sticky top-0 z-30 flex h-20 items-center justify-between border-b border-[#E7DDD6] bg-[#FFFDF9] px-8">
+        <header className="sticky top-0 z-30 flex h-20 items-center justify-between gap-4 border-b border-[#E7DDD6] bg-[#FFFDF9] px-6 sm:px-8">
           {/* Search Placeholder */}
-          <div className="relative w-96">
+          <div className="relative w-full max-w-sm">
             <Search className="absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-[#6B6B6B]" />
             <input
               type="text"
@@ -122,15 +123,7 @@ export function AdminShell({ children }: { children: ReactNode }) {
             />
           </div>
 
-          <div className="flex items-center gap-5">
-            {/* Notification Bell */}
-            <Tip label="Notifications (Coming Soon)">
-              <button className="relative flex h-11 w-11 items-center justify-center rounded-full border border-[#E7DDD6] bg-white/50 text-[#1F1F1F] transition-colors hover:bg-white hover:shadow-sm">
-                <Bell className="h-5 w-5 text-[#6B6B6B]" />
-                <span className="absolute right-3 top-3 h-2 w-2 rounded-full bg-[#C5A572] ring-2 ring-white"></span>
-              </button>
-            </Tip>
-
+          <div className="flex shrink-0 items-center">
             {/* Profile Dropdown */}
             <DropdownMenu>
               <DropdownMenuTrigger className="flex items-center gap-3 rounded-full border border-[#E7DDD6] bg-white/50 p-1 pr-4 text-left transition-colors hover:bg-white hover:shadow-sm">
@@ -153,12 +146,7 @@ export function AdminShell({ children }: { children: ReactNode }) {
                 <DropdownMenuSeparator />
                 <DropdownMenuItem
                   destructive
-                  onSelect={() => {
-                    void api.logoutSession().finally(() => {
-                      clear();
-                      router.replace('/');
-                    });
-                  }}
+                  onSelect={() => setLogoutOpen(true)}
                 >
                   <LogOut className="h-4 w-4" /> Sign out
                 </DropdownMenuItem>
@@ -188,6 +176,27 @@ export function AdminShell({ children }: { children: ReactNode }) {
           </footer>
         </main>
       </div>
+
+      <RoohaeConfirmDialog
+        open={logoutOpen}
+        onOpenChange={setLogoutOpen}
+        title="Sign out of Roohae Admin?"
+        description="You will need to sign in again to manage templates and assets."
+        confirmLabel="Sign out"
+        tone="warning"
+        loading={loggingOut}
+        onConfirm={async () => {
+          setLoggingOut(true);
+          try {
+            await api.logoutSession();
+          } finally {
+            clear();
+            setLoggingOut(false);
+            setLogoutOpen(false);
+            router.replace('/');
+          }
+        }}
+      />
     </div>
   );
 }

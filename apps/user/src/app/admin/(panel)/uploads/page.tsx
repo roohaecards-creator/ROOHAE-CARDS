@@ -29,6 +29,7 @@ import {
   DropdownMenuTrigger,
   EmptyState,
   Input,
+  RoohaeDeleteDialog,
   Skeleton,
   Tabs,
   TabsList,
@@ -56,6 +57,7 @@ export default function UploadsPage() {
   const [panel, setPanel] = useState<AssetPanelType>('all');
   const [search, setSearch] = useState('');
   const [dragging, setDragging] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string; thumbUrl: string } | null>(null);
 
   // API QUERIES & MUTATIONS:
   // Fetches asset catalog and handles file upload/deletion
@@ -183,7 +185,16 @@ export default function UploadsPage() {
                         <DropdownMenuItem onSelect={() => window.open(asset.url, '_blank')}>
                           View original
                         </DropdownMenuItem>
-                        <DropdownMenuItem destructive onSelect={() => deleteMutation.mutate(asset.id)}>
+                        <DropdownMenuItem
+                          destructive
+                          onSelect={() =>
+                            setDeleteTarget({
+                              id: asset.id,
+                              name: asset.originalName,
+                              thumbUrl: thumb ?? asset.url,
+                            })
+                          }
+                        >
                           Delete
                         </DropdownMenuItem>
                       </DropdownMenuContent>
@@ -202,6 +213,29 @@ export default function UploadsPage() {
           })}
         </div>
       )}
+
+      <RoohaeDeleteDialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+        title="Delete this asset?"
+        description="This item will be removed from your asset library. Make sure it is no longer needed before continuing."
+        itemName={deleteTarget?.name}
+        confirmLabel="Delete asset"
+        loading={deleteMutation.isPending}
+        preview={
+          deleteTarget ? (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img src={deleteTarget.thumbUrl} alt={deleteTarget.name} className="h-full w-full object-cover" />
+          ) : undefined
+        }
+        onConfirm={async () => {
+          if (!deleteTarget) return;
+          await deleteMutation.mutateAsync(deleteTarget.id);
+          setDeleteTarget(null);
+        }}
+      />
     </>
   );
 }

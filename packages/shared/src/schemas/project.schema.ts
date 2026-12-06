@@ -18,6 +18,7 @@ import { designDocumentSchema } from './design.schema';
 // Validates user-initiated project instantiation from a template on POST /api/projects.
 export const createProjectSchema = z.object({
   templateId: z.string().min(1, 'Template is required'),
+  sourceTemplateVersionId: z.string().min(1).optional(),
   title: z.string().min(1).max(120).optional(),
   /** Client-generated idempotency key preventing duplicate projects on retry/refresh. */
   clientRequestId: z.string().min(8).max(120).optional(),
@@ -49,7 +50,23 @@ export const syncProjectThumbnailSchema = z.object({
   thumbnail: z.string().min(1),
 });
 
+export const syncTemplateVersionSchema = z.object({
+  expectedSourceVersionId: z.string().min(1).optional(),
+  expectedRevision: z.number().int().min(0).optional(),
+});
+
+export const renameProjectSchema = z.object({
+  title: z
+    .string()
+    .trim()
+    .min(1, 'Design name cannot be empty')
+    .max(120, 'Design name must be 120 characters or fewer'),
+  expectedRevision: z.number().int().min(0).optional(),
+});
+
 export type CreateProjectInput = z.infer<typeof createProjectSchema>;
 export type UpdateProjectInput = z.infer<typeof updateProjectSchema>;
 export type SyncProjectThumbnailInput = z.infer<typeof syncProjectThumbnailSchema>;
+export type SyncTemplateVersionInput = z.infer<typeof syncTemplateVersionSchema>;
+export type RenameProjectInput = z.infer<typeof renameProjectSchema>;
 

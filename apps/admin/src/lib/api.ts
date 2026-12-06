@@ -15,7 +15,7 @@
 
 'use client';
 
-import { createApiClient, createAuthStore } from '@roohae/ui';
+import { auditedHardRedirect, createApiClient, createAuthStore } from '@roohae/ui';
 
 // ENVIRONMENT CONFIG:
 // Target backend API base URL with fallback to local development port 4000.
@@ -39,7 +39,11 @@ export const api = createApiClient(API_BASE_URL, {
     store.markSessionExpired();
     if (typeof window !== 'undefined' && !isInEditorRoute()) {
       store.clear();
-      window.location.href = '/login';
+      auditedHardRedirect('/login', {
+        trigger: 'auth_refresh_failed',
+        source: 'apps/admin/src/lib/api.ts',
+        reason: 'Admin session expired outside editor',
+      });
     }
   },
 });

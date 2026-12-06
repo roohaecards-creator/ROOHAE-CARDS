@@ -230,6 +230,7 @@ export class AssetsService {
       scope?: AssetScope;
       projectId?: string;
       templateId?: string;
+      uploadOperationId?: string;
     } = {},
   ): Promise<Asset> {
     const storage = getStorage();
@@ -237,6 +238,17 @@ export class AssetsService {
     const viewer: AssetViewer = { userId: ownerId, role: options.actorRole ?? 'admin' };
     const kind = options.kind ?? kindFromMime(file.mimetype);
     const key = ownerScopedKey('assets/originals', file.originalname, file.sha256, ownerId);
+
+    if (options.uploadOperationId) {
+      const existingByOp = await AssetModel.findOne({
+        uploadedBy: ownerId,
+        uploadOperationId: options.uploadOperationId,
+      }).exec();
+      if (existingByOp && existingByOp.gridFsFileId && (await storage.findFileById(existingByOp.gridFsFileId))) {
+        await storage.deleteById(file.gridFsFileId).catch(() => undefined);
+        return serializeAsset(existingByOp, viewer);
+      }
+    }
 
     // Per-owner SHA-256 deduplication: delete newly streamed duplicate if existing GridFS file is healthy.
     const existing = await AssetModel.findOne({ sha256: file.sha256, uploadedBy: ownerId }).exec();
@@ -262,59 +274,117 @@ export class AssetsService {
 
       const isRaster = file.mimetype.startsWith('image/') && file.mimetype !== 'image/svg+xml';
       if (isRaster) {
-        const result = await this.createRasterThumbnailInGridFs({
-          sourceGridFsFileId: file.gridFsFileId,
-          mimeType: file.mimetype,
-          assetId: assetIdStr,
-          ownerId,
-          scope,
-          originalName: file.originalname,
-          thumbKey,
-          projectId: options.projectId,
-          templateId: options.templateId,
-        });
-        width = result.width;
-        height = result.height;
-        if (result.variant) {
-          thumbGridFsId = result.variant.gridFsFileId;
-          variants.push(result.variant);
+        if (file.precomputedThumb?.buffer) {
+          const pre = file.precomputedThumb;
+          width = pre.origWidth;
+          height = pre.origHeight;
+          const thumbStored = await storage.put({
+            filename: `${path.basename(file.originalname, path.extname(file.originalname))}-thumb.webp`,
+            body: pre.buffer,
+            contentType: 'image/webp',
+            metadata: {
+              ownerId,
+              scope,
+              assetId: assetIdStr,
+              variant: 'thumbnail',
+              storageKey: thumbKey,
+              mimeType: 'image/webp',
+              originalName: `${path.basename(file.originalname, path.extname(file.originalname))}-thumb.webp`,
+              width: pre.width,
+              height: pre.height,
+              projectId: options.projectId,
+              templateId: options.templateId,
+            },
+          });
+          thumbGridFsId = thumbStored.fileId;
+          variants.push({
+            name: 'thumbnail',
+            key: thumbKey,
+            gridFsFileId: thumbStored.fileId,
+            sha256: thumbStored.sha256,
+            mimeType: 'image/webp',
+            width: pre.width,
+            height: pre.height,
+            sizeBytes: thumbStored.sizeBytes,
+          });
+        } else {
+          const result = await this.createRasterThumbnailInGridFs({
+            sourceGridFsFileId: file.gridFsFileId,
+            mimeType: file.mimetype,
+            assetId: assetIdStr,
+            ownerId,
+            scope,
+            originalName: file.originalname,
+            thumbKey,
+            projectId: options.projectId,
+            templateId: options.templateId,
+          });
+          width = result.width;
+          height = result.height;
+          if (result.variant) {
+            thumbGridFsId = result.variant.gridFsFileId;
+            variants.push(result.variant);
+          }
         }
       }
 
-      const doc = await AssetModel.create({
-        _id: assetId,
-        scope,
-        kind,
-        originalName: file.originalname,
-        mimeType: file.mimetype,
-        key,
-        gridFsFileId: file.gridFsFileId,
-        sha256: file.sha256,
-        sizeBytes: file.sizeBytes,
-        width,
-        height,
-        variants,
-        tags: options.tags ?? [],
-        folder: options.folder,
-        projectId: options.projectId,
-        templateId: options.templateId,
-        uploadedBy: ownerId,
-      });
+      let doc: AssetDocument;
+      try {
+        doc = await AssetModel.create({
+          _id: assetId,
+          scope,
+          kind,
+          originalName: file.originalname,
+          mimeType: file.mimetype,
+          key,
+          ...(options.uploadOperationId ? { uploadOperationId: options.uploadOperationId } : {}),
+          gridFsFileId: file.gridFsFileId,
+          sha256: file.sha256,
+          sizeBytes: file.sizeBytes,
+          width,
+          height,
+          variants,
+          tags: options.tags ?? [],
+          folder: options.folder,
+          projectId: options.projectId,
+          templateId: options.templateId,
+          uploadedBy: ownerId,
+        });
+      } catch (createErr) {
+        if ((createErr as { code?: number })?.code === 11000) {
+          const raced =
+            (options.uploadOperationId
+              ? await AssetModel.findOne({
+                  uploadedBy: ownerId,
+                  uploadOperationId: options.uploadOperationId,
+                }).exec()
+              : null) ?? (await AssetModel.findOne({ key }).exec());
+          if (raced) {
+            await Promise.allSettled([
+              storage.deleteById(file.gridFsFileId),
+              thumbGridFsId ? storage.deleteById(thumbGridFsId) : Promise.resolve(),
+            ]);
+            return serializeAsset(raced, viewer);
+          }
+        }
+        throw createErr;
+      }
 
-      await storage.updateMetadata(file.gridFsFileId, {
-        assetId: assetIdStr,
-        width,
-        height,
-        storageKey: key,
-        projectId: options.projectId,
-        templateId: options.templateId,
-      });
-
-      await activityService.log(ownerId, options.actorRole ?? 'admin', 'asset.upload', 'asset', doc.id, {
-        name: file.originalname,
-        kind,
-        storage: 'gridfs',
-      });
+      await Promise.all([
+        storage.updateMetadata(file.gridFsFileId, {
+          assetId: assetIdStr,
+          width,
+          height,
+          storageKey: key,
+          projectId: options.projectId,
+          templateId: options.templateId,
+        }),
+        activityService.log(ownerId, options.actorRole ?? 'admin', 'asset.upload', 'asset', doc.id, {
+          name: file.originalname,
+          kind,
+          storage: 'gridfs',
+        }),
+      ]);
       return serializeAsset(doc, viewer);
     } catch (err) {
       // Compensating cleanup: remove GridFS blobs if metadata write failed.
@@ -541,25 +611,30 @@ export class AssetsService {
     const allowed = new Set<string>();
     const viewer: AssetViewer = { userId, role: 'user' };
 
-    if (scope.projectId) {
-      const { ProjectModel } = await import('../projects/project.model');
-      const project = await ProjectModel.findById(scope.projectId).exec();
-      if (project && String(project.userId) === userId) {
-        for (const id of collectAssetIds(project.document)) allowed.add(id);
-      }
-    }
-
-    if (scope.templateId) {
-      const { TemplateModel } = await import('../templates/template.model');
-      const template = await TemplateModel.findById(scope.templateId).exec();
-      if (template && template.status === 'published') {
-        for (const id of collectAssetIds(template.document)) allowed.add(id);
-      }
-    }
-
     const requested = [...new Set(ids)].filter((id) => mongoose.Types.ObjectId.isValid(id));
     if (!requested.length) return [];
-    const docs = await AssetModel.find({ _id: { $in: requested } }).exec();
+
+    const [project, template, docs] = await Promise.all([
+      scope.projectId
+        ? import('../projects/project.model').then(({ ProjectModel }) =>
+            ProjectModel.findById(scope.projectId).select('userId document').lean().exec(),
+          )
+        : Promise.resolve(null),
+      scope.templateId
+        ? import('../templates/template.model').then(({ TemplateModel }) =>
+            TemplateModel.findById(scope.templateId).select('status document').lean().exec(),
+          )
+        : Promise.resolve(null),
+      AssetModel.find({ _id: { $in: requested } }).exec(),
+    ]);
+
+    if (project && String(project.userId) === userId) {
+      for (const id of collectAssetIds(project.document)) allowed.add(id);
+    }
+    if (template && template.status === 'published') {
+      for (const id of collectAssetIds(template.document)) allowed.add(id);
+    }
+
     return docs
       .filter((doc) => allowed.has(doc.id) || String(doc.uploadedBy) === userId)
       .map((doc) => serializeAsset(doc, viewer));
@@ -618,6 +693,37 @@ export class AssetsService {
 
   async remove(adminId: string, id: string): Promise<void> {
     const doc = await this.findByIdOrThrow(id);
+
+    const [{ TemplateModel }, { ProjectModel }] = await Promise.all([
+      import('../templates/template.model'),
+      import('../projects/project.model'),
+    ]);
+    const [inTemplate, inProject] = await Promise.all([
+      TemplateModel.exists({
+        $or: [
+          { thumbnailAssetId: id },
+          { 'document.pages.backgroundAssetId': id },
+          { 'document.pages.objects.assetId': id },
+          { 'document.pages.objects.allowedAssetIds': id },
+          { 'draftDocument.pages.backgroundAssetId': id },
+          { 'draftDocument.pages.objects.assetId': id },
+          { 'draftDocument.pages.objects.allowedAssetIds': id },
+        ],
+      }),
+      ProjectModel.exists({
+        $or: [
+          { thumbnailAssetId: id },
+          { 'document.pages.backgroundAssetId': id },
+          { 'document.pages.objects.assetId': id },
+        ],
+      }),
+    ]);
+    if (inTemplate || inProject) {
+      throw ApiError.conflict(
+        'This asset is currently referenced by one or more templates or user designs and cannot be deleted.',
+      );
+    }
+
     const storage = getStorage();
 
     await Promise.allSettled([

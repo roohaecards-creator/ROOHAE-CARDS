@@ -186,6 +186,63 @@ export function useSetTemplateStatus() {
   });
 }
 
+export interface PublishVersionResult {
+  template: Template;
+  version: import('@roohae/shared').TemplateVersion;
+  propagatedProjectsCount: number;
+}
+
+export function usePublishTemplateVersion(id: string | undefined) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (input?: {
+      thumbnail?: string;
+      expectedDraftRevision?: number;
+      idempotencyKey?: string;
+    }) =>
+      (await api.post<Envelope<PublishVersionResult>>(`/templates/${id}/publish`, input ?? {}))
+        .data.data,
+    onSuccess: (result) => {
+      qc.setQueryData(['templates', 'detail', result.template.id], result.template);
+      void qc.invalidateQueries({ queryKey: ['templates'], exact: false, refetchType: 'all' });
+      void qc.invalidateQueries({ queryKey: ['projects'], exact: false, refetchType: 'all' });
+    },
+    onError,
+  });
+}
+
+export function useTemplateVersions(id: string | undefined, enabled = true) {
+  return useQuery({
+    queryKey: ['templates', 'versions', id],
+    enabled: Boolean(id) && enabled,
+    staleTime: 0,
+    queryFn: async () =>
+      (
+        await api.get<Envelope<import('@roohae/shared').TemplateVersion[]>>(
+          `/templates/${id}/versions`,
+        )
+      ).data.data,
+  });
+}
+
+export function useRollbackTemplateVersion(id: string | undefined) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (versionId: string) =>
+      (
+        await api.post<Envelope<PublishVersionResult>>(
+          `/templates/${id}/versions/${versionId}/rollback`,
+        )
+      ).data.data,
+    onSuccess: (result) => {
+      qc.setQueryData(['templates', 'detail', result.template.id], result.template);
+      void qc.invalidateQueries({ queryKey: ['templates'], exact: false, refetchType: 'all' });
+      void qc.invalidateQueries({ queryKey: ['projects'], exact: false, refetchType: 'all' });
+    },
+    onError,
+  });
+}
+
 export function useDuplicateTemplate() {
   const qc = useQueryClient();
   return useMutation({

@@ -15,7 +15,7 @@
 
 'use client';
 
-import { createApiClient, createAuthStore } from '@roohae/ui';
+import { auditedHardRedirect, createApiClient, createAuthStore } from '@roohae/ui';
 
 export const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
 
@@ -38,7 +38,11 @@ export const api = createApiClient(API_BASE_URL, {
     // instead of wiping state with a hard navigation reload.
     if (typeof window !== 'undefined' && !isInEditorRoute()) {
       store.clear();
-      window.location.href = '/login';
+      auditedHardRedirect('/login', {
+        trigger: 'auth_refresh_failed',
+        source: 'apps/user/src/lib/api.ts',
+        reason: 'User session expired outside editor',
+      });
     }
   },
 });

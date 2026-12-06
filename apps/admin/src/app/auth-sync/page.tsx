@@ -49,8 +49,8 @@ function SyncContent() {
     
     // Fallback if payload is invalid or missing
     // NAVIGATION:
-    // If validation fails, redirects back to central login portal
-    window.location.replace('http://localhost:3001/login');
+    // If validation fails, route back to admin login via Next.js router
+    router.replace('/login');
   }, [searchParams, router, setSession]);
 
   return (

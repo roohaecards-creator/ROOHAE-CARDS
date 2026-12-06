@@ -25,7 +25,7 @@ import type {
   Project,
   Template,
 } from '@roohae/shared';
-import { apiErrorMessage } from '@roohae/ui';
+import { apiErrorMessage, computeUploadTimeoutMs } from '@roohae/ui';
 import { api } from './api';
 
 interface Envelope<T> {
@@ -61,8 +61,7 @@ export function useTemplate(id: string | undefined) {
 export function useTemplates(filters: { categoryId?: string; search?: string }) {
   return useQuery({
     queryKey: ['templates', filters],
-    staleTime: 0,
-    refetchOnMount: 'always',
+    staleTime: 60_000,
     queryFn: async () => {
       const res = await api.get<Envelope<Template[]>>('/templates', {
         params: {
@@ -79,8 +78,7 @@ export function useTemplates(filters: { categoryId?: string; search?: string }) 
 export function useProjects(search = '') {
   return useQuery({
     queryKey: ['projects', search],
-    staleTime: 0,
-    refetchOnMount: 'always',
+    staleTime: 60_000,
     queryFn: async () =>
       (
         await api.get<Envelope<Project[]>>('/projects', {
@@ -109,6 +107,7 @@ export function useCreateProject() {
   return useMutation({
     mutationFn: async (input: {
       templateId: string;
+      sourceTemplateVersionId?: string;
       title?: string;
       clientRequestId?: string;
       document?: DesignDocument;
@@ -116,7 +115,9 @@ export function useCreateProject() {
     }) => (await api.post<Envelope<Project>>('/projects', input)).data.data,
     onSuccess: (created) => {
       qc.setQueryData(['projects', 'detail', created.id], created);
-      void qc.invalidateQueries({ queryKey: ['projects'], exact: false, refetchType: 'all' });
+      void qc.invalidateQueries({
+        predicate: (q) => q.queryKey[0] === 'projects' && q.queryKey[1] !== 'detail',
+      });
     },
   });
 }
@@ -140,7 +141,102 @@ export function useSaveProject(defaultId: string | undefined) {
     },
     onSuccess: (updated) => {
       qc.setQueryData(['projects', 'detail', updated.id], updated);
-      void qc.invalidateQueries({ queryKey: ['projects'], exact: false, refetchType: 'all' });
+      void qc.invalidateQueries({
+        predicate: (q) => q.queryKey[0] === 'projects' && q.queryKey[1] !== 'detail',
+      });
+    },
+  });
+}
+
+export function useSyncProjectToLatest(defaultId: string | undefined) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (input?: {
+      projectId?: string;
+      expectedSourceVersionId?: string;
+      expectedRevision?: number;
+    }) => {
+      const targetId = input?.projectId ?? defaultId;
+      if (!targetId) throw new Error('Project id is missing');
+      return (
+        await api.post<Envelope<Project>>(`/projects/${targetId}/sync-template-version`, {
+          ...(input?.expectedSourceVersionId
+            ? { expectedSourceVersionId: input.expectedSourceVersionId }
+            : {}),
+          ...(input?.expectedRevision !== undefined
+            ? { expectedRevision: input.expectedRevision }
+            : {}),
+        })
+      ).data.data;
+    },
+    onSuccess: (updated) => {
+      qc.setQueryData(['projects', 'detail', updated.id], updated);
+      void qc.invalidateQueries({
+        predicate: (q) => q.queryKey[0] === 'projects' && q.queryKey[1] !== 'detail',
+      });
+    },
+  });
+}
+
+export interface TemplateMergeSummary {
+  addedObjects: number;
+  removedObjects: number;
+  updatedObjects: number;
+  preservedCustomizations: number;
+  addedPages: number;
+  removedPages: number;
+}
+
+export function useMergeProjectTemplateUpdate(defaultId: string | undefined) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (input?: { projectId?: string; expectedRevision?: number }) => {
+      const targetId = input?.projectId ?? defaultId;
+      if (!targetId) throw new Error('Project id is missing');
+      return (
+        await api.post<Envelope<{ project: Project; summary: TemplateMergeSummary }>>(
+          `/projects/${targetId}/merge-template`,
+          {
+            ...(input?.expectedRevision !== undefined
+              ? { expectedRevision: input.expectedRevision }
+              : {}),
+          },
+        )
+      ).data.data;
+    },
+    onSuccess: (result) => {
+      qc.setQueryData(['projects', 'detail', result.project.id], result.project);
+      void qc.invalidateQueries({
+        predicate: (q) => q.queryKey[0] === 'projects' && q.queryKey[1] !== 'detail',
+      });
+    },
+  });
+}
+
+export function useRenameProject(defaultId: string | undefined) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (input: {
+      projectId?: string;
+      title: string;
+      expectedRevision?: number;
+    }) => {
+      const targetId = input.projectId ?? defaultId;
+      if (!targetId) throw new Error('Project id is missing');
+      return (
+        await api.patch<Envelope<Project>>(`/projects/${targetId}/rename`, {
+          title: input.title,
+          ...(input.expectedRevision !== undefined
+            ? { expectedRevision: input.expectedRevision }
+            : {}),
+        })
+      ).data.data;
+    },
+    onSuccess: (updated) => {
+      qc.setQueryData(['projects', 'detail', updated.id], updated);
+      void qc.invalidateQueries({
+        predicate: (q) => q.queryKey[0] === 'projects' && q.queryKey[1] !== 'detail',
+      });
     },
   });
 }
@@ -168,7 +264,9 @@ export function useSyncProjectThumbnail(defaultId: string | undefined) {
     },
     onSuccess: (updated) => {
       qc.setQueryData(['projects', 'detail', updated.id], updated);
-      void qc.invalidateQueries({ queryKey: ['projects'], exact: false, refetchType: 'all' });
+      void qc.invalidateQueries({
+        predicate: (q) => q.queryKey[0] === 'projects' && q.queryKey[1] !== 'detail',
+      });
     },
   });
 }
@@ -211,16 +309,35 @@ export function useResolveAssets(
   });
 }
 
+export interface UploadReplacementInput {
+  file: File;
+  operationId?: string;
+  onProgress?: (loadedBytes: number, totalBytes?: number) => void;
+}
+
 /**
  * Upload a replacement image for an editable placeholder (original preserved).
+ * Supports idempotent X-Upload-Operation-Id retries, adaptive timeouts, and real progress bytes.
  * Always resolves to an array.
  */
 export function useUploadReplacement() {
   return useMutation({
-    mutationFn: async (file: File) => {
+    mutationFn: async (input: File | UploadReplacementInput) => {
+      const file = input instanceof File ? input : input.file;
+      const operationId = input instanceof File ? undefined : input.operationId;
+      const onProgress = input instanceof File ? undefined : input.onProgress;
       const form = new FormData();
       form.append('file', file);
-      return (await api.post<Envelope<Asset[]>>('/assets/replacements', form)).data.data;
+      const res = await api.post<Envelope<Asset[]>>('/assets/replacements', form, {
+        timeout: computeUploadTimeoutMs(file.size),
+        headers: operationId ? { 'X-Upload-Operation-Id': operationId } : undefined,
+        onUploadProgress: onProgress
+          ? (evt) => {
+              onProgress(evt.loaded, evt.total ?? file.size);
+            }
+          : undefined,
+      });
+      return res.data.data;
     },
     onError,
   });

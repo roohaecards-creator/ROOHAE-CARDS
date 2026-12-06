@@ -23,6 +23,16 @@ export interface ProjectDoc {
   title: string;
   userId: Schema.Types.ObjectId;
   templateId: Schema.Types.ObjectId;
+  sourceTemplateId?: Schema.Types.ObjectId;
+  sourceTemplateVersionId?: Schema.Types.ObjectId;
+  sourceTemplateVersionNumber?: number;
+  sourceTemplateRevision?: number;
+  isUserCustomized?: boolean;
+  isDetachedFromTemplate?: boolean;
+  hasUserSavedChanges?: boolean;
+  userRevision?: number;
+  lastUserModifiedAt?: Date;
+  lastTemplateSyncAt?: Date;
   clientRequestId?: string;
   width: number;
   height: number;
@@ -44,6 +54,16 @@ const projectSchema = new Schema<ProjectDoc>(
     title: { type: String, required: true, trim: true, maxlength: 120 },
     userId: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
     templateId: { type: Schema.Types.ObjectId, ref: 'Template', required: true, index: true },
+    sourceTemplateId: { type: Schema.Types.ObjectId, ref: 'Template', index: true },
+    sourceTemplateVersionId: { type: Schema.Types.ObjectId, ref: 'TemplateVersion', index: true },
+    sourceTemplateVersionNumber: { type: Number },
+    sourceTemplateRevision: { type: Number },
+    isUserCustomized: { type: Boolean },
+    isDetachedFromTemplate: { type: Boolean },
+    hasUserSavedChanges: { type: Boolean },
+    userRevision: { type: Number, default: 0 },
+    lastUserModifiedAt: { type: Date },
+    lastTemplateSyncAt: { type: Date },
     clientRequestId: { type: String },
     width: { type: Number, required: true },
     height: { type: Number, required: true },
@@ -70,6 +90,9 @@ const projectSchema = new Schema<ProjectDoc>(
 );
 
 projectSchema.index({ userId: 1, lastEditedAt: -1 });
-projectSchema.index({ userId: 1, clientRequestId: 1 }, { unique: true, sparse: true });
+projectSchema.index(
+  { userId: 1, clientRequestId: 1 },
+  { unique: true, partialFilterExpression: { clientRequestId: { $type: 'string' } } },
+);
 
 export const ProjectModel: Model<ProjectDoc> = model<ProjectDoc>('Project', projectSchema);

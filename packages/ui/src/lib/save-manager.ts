@@ -39,6 +39,9 @@ export interface UseEditorSaveManagerOptions {
   onDiagnostic?: (event: SaveDiagnosticEvent) => void;
   shouldSkipRetry?: (err: unknown) => boolean;
   shouldDeferAutosave?: () => boolean;
+  hasPendingUploads?: () => boolean;
+  hasFailedUploads?: () => boolean;
+  waitForPendingUploads?: () => Promise<void>;
   /** Optional revision sync callback fired when tab visibility restores cleanly. */
   onVisibilityResume?: () => Promise<void> | void;
   debounceMs?: number;
@@ -63,6 +66,9 @@ export function useEditorSaveManager(options: UseEditorSaveManagerOptions) {
     onDiagnostic: options.onDiagnostic,
     shouldSkipRetry: options.shouldSkipRetry,
     shouldDeferAutosave: options.shouldDeferAutosave,
+    hasPendingUploads: options.hasPendingUploads,
+    hasFailedUploads: options.hasFailedUploads,
+    waitForPendingUploads: options.waitForPendingUploads,
     isOffline: () => typeof navigator !== 'undefined' && navigator.onLine === false,
   };
 

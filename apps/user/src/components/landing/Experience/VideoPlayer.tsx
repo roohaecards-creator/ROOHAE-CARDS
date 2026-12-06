@@ -18,18 +18,30 @@ import { motion, AnimatePresence } from "framer-motion";
 
 export function VideoPlayer() {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const fadeIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const [isMuted, setIsMuted] = useState(true);
   const [isLoading, setIsLoading] = useState(true);
 
   // Fallback if onLoadedData doesn't fire
   useEffect(() => {
     const timer = setTimeout(() => setIsLoading(false), 2000);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      if (fadeIntervalRef.current) {
+        clearInterval(fadeIntervalRef.current);
+        fadeIntervalRef.current = null;
+      }
+    };
   }, []);
 
   const toggleSound = () => {
     const video = videoRef.current;
     if (!video) return;
+
+    if (fadeIntervalRef.current) {
+      clearInterval(fadeIntervalRef.current);
+      fadeIntervalRef.current = null;
+    }
 
     if (isMuted) {
       video.muted = false;
@@ -39,12 +51,13 @@ export function VideoPlayer() {
       let vol = 0;
       const interval = 30;
       const step = interval / 600; // 600ms fade
-      const fadeIn = setInterval(() => {
+      fadeIntervalRef.current = setInterval(() => {
         if (vol < 1) {
           vol += step;
           video.volume = Math.min(vol, 1);
-        } else {
-          clearInterval(fadeIn);
+        } else if (fadeIntervalRef.current) {
+          clearInterval(fadeIntervalRef.current);
+          fadeIntervalRef.current = null;
         }
       }, interval);
     } else {
@@ -53,12 +66,15 @@ export function VideoPlayer() {
       const step = interval / 600;
       setIsMuted(true);
 
-      const fadeOut = setInterval(() => {
+      fadeIntervalRef.current = setInterval(() => {
         if (vol > 0) {
           vol -= step;
           video.volume = Math.max(vol, 0);
         } else {
-          clearInterval(fadeOut);
+          if (fadeIntervalRef.current) {
+            clearInterval(fadeIntervalRef.current);
+            fadeIntervalRef.current = null;
+          }
           video.muted = true;
         }
       }, interval);

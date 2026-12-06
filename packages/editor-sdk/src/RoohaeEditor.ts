@@ -115,6 +115,7 @@ export class RoohaeEditor {
   private mutationSeq = 0;
   private clipboard: FabricObject | null = null;
   private pointerSafetyCleanup?: () => void;
+  private pendingMediaUploads = new Set<Promise<unknown>>();
 
   constructor(canvasEl: HTMLCanvasElement, options: EditorOptions) {
     this.mode = options.mode;
@@ -164,6 +165,7 @@ export class RoohaeEditor {
   async replaceDocument(nextDoc: DesignDocument, options: { markDirty?: boolean } = {}): Promise<void> {
     if (this.disposed) return;
     this.ifClearCommitTimer();
+    this.canvas.discardActiveObject();
     this.doc = structuredClone(nextDoc);
     this.zoom = 1;
     const targetPage = Math.min(this.activePageIndex, Math.max(0, this.doc.pages.length - 1));
@@ -498,6 +500,55 @@ export class RoohaeEditor {
     await this.addImage(uploaded.id, uploaded.url, { assetType: 'signature' });
   }
 
+  hasPendingMediaUploads(): boolean {
+    return this.pendingMediaUploads.size > 0;
+  }
+
+  async waitForPendingMediaUploads(): Promise<void> {
+    while (this.pendingMediaUploads.size > 0) {
+      await Promise.allSettled(Array.from(this.pendingMediaUploads));
+    }
+  }
+
+  /**
+   * Persist pixels erased from a raster FabricImage by uploading a transparent PNG
+   * to MongoDB GridFS and replacing the object's assetId (never storing Base64 in DesignDocument).
+   */
+  async persistErasedImage(img: FabricImage, canvasEl: HTMLCanvasElement): Promise<void> {
+    if (this.disposed) return;
+    this.notifyDocumentMutated();
+
+    const task = (async () => {
+      if (this.uploadGeneratedAsset) {
+        const blob = await new Promise<Blob>((resolve, reject) => {
+          if (typeof canvasEl.toBlob === 'function') {
+            canvasEl.toBlob(
+              (b) => (b ? resolve(b) : reject(new Error('Failed to encode erased image'))),
+              'image/png',
+            );
+          } else {
+            reject(new Error('Canvas toBlob is unavailable'));
+          }
+        });
+        const uploaded = await this.uploadGeneratedAsset(blob, 'erased-image.png', 'generated');
+        if (this.disposed || !img.canvas) return;
+        (img as unknown as { assetId?: string }).assetId = uploaded.id;
+        img.set({ dirty: true });
+      } else {
+        (img as unknown as { src?: string }).src = canvasEl.toDataURL('image/png');
+        img.set({ dirty: true });
+      }
+      this.commit();
+    })();
+
+    this.pendingMediaUploads.add(task);
+    try {
+      await task;
+    } finally {
+      this.pendingMediaUploads.delete(task);
+    }
+  }
+
   private addAndCenter(obj: FabricObject): void {
     this.canvas.add(obj);
     this.canvas.centerObject(obj);
@@ -585,7 +636,7 @@ export class RoohaeEditor {
       if (!this.loading) this.commit();
     });
     this.canvas.on('text:changed', () => {
-      if (!this.loading) this.commit();
+      if (!this.loading) this.commitSoon(300);
     });
     this.canvas.on('text:editing:exited', () => {
       if (!this.loading) this.commit();
@@ -678,10 +729,17 @@ export class RoohaeEditor {
 
   private syncActivePage(): void {
     const page = this.activePage();
+    const baselineById = new Map(page.objects.map((o) => [o.id, o]));
     page.objects = this.canvas
       .getObjects()
       .filter((o) => !(o as { _roohTransient?: boolean })._roohTransient)
-      .map((o) => toDesignObject(o));
+      .map((o) => {
+        const rooh = o as Rooh;
+        if (this.mode === 'user' && !rooh.roohEditable && rooh.id && baselineById.has(rooh.id)) {
+          return baselineById.get(rooh.id)!;
+        }
+        return toDesignObject(o);
+      });
     page.background = String(this.canvas.backgroundColor ?? '#ffffff');
   }
 
@@ -800,6 +858,14 @@ export class RoohaeEditor {
       index,
       active: index === this.activePageIndex,
     }));
+  }
+
+  getActivePageIndex(): number {
+    return this.activePageIndex;
+  }
+
+  getActivePageId(): string {
+    return this.doc.pages[this.activePageIndex]?.id ?? this.doc.pages[0]?.id ?? '';
   }
 
   async setActivePage(index: number): Promise<void> {

@@ -32,7 +32,23 @@ export interface TemplateDoc {
   height: number;
   unit: MeasurementUnit;
   orientation: Orientation;
+  /** Published (or initial) snapshot visible to end-users. */
   document: DesignDocument;
+  /** Admin's editable working draft (never exposed to regular users). */
+  draftDocument?: DesignDocument;
+  draftRevision: number;
+  draftAssetIds?: string[];
+  draftFontFamilies?: string[];
+  draftThumbnailAssetId?: string;
+  draftThumbnailUrl?: string;
+  draftThumbnailRevision?: number;
+  publishedVersionId?: Schema.Types.ObjectId;
+  publishedVersionNumber: number;
+  publishedRevision?: number;
+  publishedDocumentHash?: string;
+  hasUnpublishedChanges: boolean;
+  lastPublishedBy?: Schema.Types.ObjectId;
+  publishLockId?: string;
   thumbnailAssetId?: string;
   thumbnailUrl?: string;
   thumbnailRevision?: number;
@@ -60,6 +76,20 @@ const templateSchema = new Schema<TemplateDoc>(
     unit: { type: String, enum: MEASUREMENT_UNITS, required: true },
     orientation: { type: String, enum: ORIENTATIONS, required: true },
     document: { type: Schema.Types.Mixed, required: true },
+    draftDocument: { type: Schema.Types.Mixed },
+    draftRevision: { type: Number, default: 0 },
+    draftAssetIds: { type: [String], default: undefined },
+    draftFontFamilies: { type: [String], default: undefined },
+    draftThumbnailAssetId: { type: String },
+    draftThumbnailUrl: { type: String },
+    draftThumbnailRevision: { type: Number },
+    publishedVersionId: { type: Schema.Types.ObjectId, ref: 'TemplateVersion', index: true },
+    publishedVersionNumber: { type: Number, default: 0 },
+    publishedRevision: { type: Number },
+    publishedDocumentHash: { type: String },
+    hasUnpublishedChanges: { type: Boolean, default: false },
+    lastPublishedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+    publishLockId: { type: String },
     thumbnailAssetId: { type: String },
     thumbnailUrl: { type: String },
     thumbnailRevision: { type: Number },

@@ -106,6 +106,12 @@ export interface SaveControllerHandlers {
   shouldDeferAutosave?: () => boolean;
   /** Return true when browser reports offline connectivity. */
   isOffline?: () => boolean;
+  /** Return true when any required asset/image upload is still in flight. */
+  hasPendingUploads?: () => boolean;
+  /** Return true when any required asset/image upload failed and needs retry. */
+  hasFailedUploads?: () => boolean;
+  /** Wait for all active asset/image uploads to finish before serializing and saving. */
+  waitForPendingUploads?: () => Promise<void>;
 }
 
 export interface SaveControllerOptions {
@@ -277,9 +283,19 @@ export class SaveController {
   }
 
   getSnapshot(): SaveStateSnapshot {
-    const isDirty = this.localSeq > this.savedSeq;
+    const pendingUploads = Boolean(this.handlers.hasPendingUploads?.());
+    const failedUploads = Boolean(this.handlers.hasFailedUploads?.());
+    const isDirty = this.localSeq > this.savedSeq || pendingUploads || failedUploads;
+    const effectiveStatus: SaveStatus =
+      this.status === 'saved' && pendingUploads
+        ? 'saving'
+        : this.status === 'saved' && failedUploads
+          ? 'error'
+          : this.status === 'saved' && isDirty
+            ? 'dirty'
+            : this.status;
     return {
-      status: this.status,
+      status: effectiveStatus,
       lifecycleState: this.lifecycleState,
       sessionId: this.sessionId,
       documentId: this.documentId,
@@ -290,12 +306,15 @@ export class SaveController {
       pendingRevision: isDirty ? this.localSeq : null,
       inFlightRevision: this.inFlightRevision,
       lastSavedAt: this.lastSavedAt,
-      lastError: this.lastError,
+      lastError:
+        effectiveStatus === 'error' && !this.lastError && failedUploads
+          ? 'Image upload failed — retry before saving'
+          : this.lastError,
       conflict: this.conflict ? { ...this.conflict } : null,
       hasUnsavedChanges: isDirty,
       isDirty,
-      isSaving: this.status === 'saving' || Boolean(this.inFlightPromise),
-      hasSaveError: this.status === 'error',
+      isSaving: this.status === 'saving' || Boolean(this.inFlightPromise) || pendingUploads,
+      hasSaveError: effectiveStatus === 'error',
       thumbnailPending: this.pendingThumbnailRevision !== null,
       thumbnailRevision: this.lastThumbnailRevision,
     };
@@ -523,8 +542,17 @@ export class SaveController {
       });
     }
 
-    this.inFlightPromise = this.runLoop(manual, withThumbnail);
-    return this.inFlightPromise;
+    let settledSync = false;
+    const loop = this.runLoop(manual, withThumbnail).finally(() => {
+      settledSync = true;
+      if (this.inFlightPromise === loop) {
+        this.inFlightPromise = null;
+      }
+    });
+    if (!settledSync) {
+      this.inFlightPromise = loop;
+    }
+    return loop;
   }
 
   private async runThumbnailSync(targetRevision: number): Promise<boolean> {
@@ -610,6 +638,23 @@ export class SaveController {
         this.emit();
 
         try {
+          if (this.handlers.hasPendingUploads?.() && this.handlers.waitForPendingUploads) {
+            await this.handlers.waitForPendingUploads();
+          }
+          if (this.destroyed) return false;
+          if (this.handlers.hasFailedUploads?.()) {
+            this.inFlightRevision = null;
+            this.status = 'error';
+            this.lastError = 'An image upload failed. Retry the upload to save all changes.';
+            this.transitionLifecycle('FAILED', { correlationId, errorCategory: 'validation' });
+            this.emit();
+            if (runManual) {
+              this.handlers.onErrorMessage?.(this.lastError);
+            }
+            finalSuccess = false;
+            break;
+          }
+
           const result = await this.handlers.performSave({
             seq: seqAtStart,
             withThumbnail: includeInlineThumb,

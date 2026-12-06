@@ -14,7 +14,7 @@
 
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { motion } from 'framer-motion';
 import { LayoutTemplate, Search, Sparkles } from 'lucide-react';
@@ -30,11 +30,17 @@ export default function DashboardPage() {
   // Tracks active category id filter and search input query
   const [categoryId, setCategoryId] = useState<string>('');
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedSearch(search), 250);
+    return () => window.clearTimeout(t);
+  }, [search]);
 
   // API QUERIES:
   // Fetches available categories and filtered published templates
   const { data: categories } = useCategories();
-  const { data: templates, isLoading } = useTemplates({ categoryId, search });
+  const { data: templates, isLoading } = useTemplates({ categoryId, search: debouncedSearch });
 
   // NAVIGATION:
   // Launches designer session for the selected template without saving upfront

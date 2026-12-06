@@ -13,6 +13,7 @@
  * - apps/admin & apps/user (clients connecting through CORS and rate limit gates)
  */
 
+import crypto from 'node:crypto';
 import compression from 'compression';
 import cookieParser from 'cookie-parser';
 import cors from 'cors';
@@ -22,6 +23,7 @@ import helmet from 'helmet';
 import { env } from './config/env';
 import { ApiError } from './lib/errors';
 import { asyncHandler } from './lib/http';
+import { logger } from './lib/logger';
 import { errorHandler, notFoundHandler } from './middlewares/error.middleware';
 import { AssetModel } from './modules/assets/asset.model';
 import { streamAssetContent } from './modules/assets/assets.routes';
@@ -42,9 +44,35 @@ export function createApp(): Express {
     cors({
       origin: env.CORS_ORIGINS.filter((o) => o !== '*'),
       credentials: true,
-      exposedHeaders: ['ETag', 'Content-Length', 'Content-Type'],
+      exposedHeaders: ['ETag', 'Content-Length', 'Content-Type', 'X-Request-Id'],
     }),
   );
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const incomingId = req.header('x-request-id');
+    const reqId =
+      incomingId && /^[a-zA-Z0-9_-]{4,64}$/.test(incomingId)
+        ? incomingId
+        : crypto.randomBytes(8).toString('hex');
+    (req as Request & { reqId?: string }).reqId = reqId;
+    res.setHeader('X-Request-Id', reqId);
+    const startNs = process.hrtime.bigint();
+    res.on('finish', () => {
+      const durationMs = Number(process.hrtime.bigint() - startNs) / 1_000_000;
+      if (durationMs >= 750 || res.statusCode >= 500) {
+        logger.warn(
+          {
+            reqId,
+            method: req.method,
+            path: req.path,
+            status: res.statusCode,
+            durationMs: Math.round(durationMs),
+          },
+          res.statusCode >= 500 ? 'Request failed' : 'Slow API request',
+        );
+      }
+    });
+    next();
+  });
   app.use(compression());
   app.use(cookieParser());
   // Design documents can be large; thumbnails arrive as data URLs.

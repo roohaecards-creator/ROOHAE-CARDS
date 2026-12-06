@@ -16,7 +16,7 @@
 
 'use client';
 
-import { memo, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { LayoutTemplate, Plus, Search } from 'lucide-react';
 import type { Template, TemplateStatus } from '@roohae/shared';
@@ -63,15 +63,21 @@ export default function TemplatesPage() {
   // SEARCH STATE:
   // Tracks user text search query
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   // MODAL STATE:
   // Controls visibility of CreateTemplateDialog
   const [createOpen, setCreateOpen] = useState(false);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedSearch(search), 250);
+    return () => window.clearTimeout(t);
+  }, [search]);
 
   // API QUERY:
   // Fetches filtered templates from GET /api/v1/templates
   const { data, isLoading } = useTemplates({
     status: status === 'all' ? undefined : status,
-    search,
+    search: debouncedSearch,
   });
 
   return (

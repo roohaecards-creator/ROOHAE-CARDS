@@ -33,14 +33,15 @@ export function errorHandler(
   res: Response,
   _next: NextFunction,
 ): void {
+  const reqId = (req as Request & { reqId?: string }).reqId;
   if (err instanceof ApiError) {
     logger.warn(
-      { method: req.method, path: req.path, status: err.statusCode, code: err.code },
+      { reqId, method: req.method, path: req.path, status: err.statusCode, code: err.code },
       err.message,
     );
     res.status(err.statusCode).json({
       success: false,
-      error: { code: err.code, message: err.message, details: err.details },
+      error: { code: err.code, message: err.message, details: err.details, requestId: reqId },
     });
     return;
   }
@@ -86,12 +87,13 @@ export function errorHandler(
     return;
   }
 
-  logger.error({ err }, 'Unhandled error');
+  logger.error({ err, reqId, method: req.method, path: req.path }, 'Unhandled error');
   res.status(500).json({
     success: false,
     error: {
       code: 'INTERNAL_ERROR',
       message: isProd ? 'Something went wrong' : (err as Error)?.message ?? 'Unknown error',
+      requestId: reqId,
     },
   });
 }

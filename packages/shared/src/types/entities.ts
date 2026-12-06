@@ -95,6 +95,24 @@ export interface Font extends BaseEntity {
   uploadedBy: string;
 }
 
+export interface TemplateVersion extends BaseEntity {
+  templateId: string;
+  versionNumber: number;
+  document: DesignDocument;
+  assetIds: string[];
+  fontFamilies: string[];
+  thumbnailAssetId?: string;
+  thumbnailUrl?: string;
+  publishedBy: string;
+  publishedByUser?: { id: string; name: string; email: string };
+  publishedAt: string;
+  documentHash: string;
+  status: 'published' | 'superseded' | 'archived';
+  sourceDraftRevision: number;
+  restoredFromVersionId?: string;
+  restoredFromVersionNumber?: number;
+}
+
 export interface Template extends BaseEntity {
   title: string;
   slug: string;
@@ -106,6 +124,13 @@ export interface Template extends BaseEntity {
   unit: MeasurementUnit;
   orientation: Orientation;
   document: DesignDocument;
+  draftDocument?: DesignDocument;
+  draftRevision?: number;
+  publishedVersionId?: string;
+  publishedVersionNumber?: number;
+  publishedRevision?: number;
+  hasUnpublishedChanges?: boolean;
+  lastPublishedBy?: string;
   thumbnailAssetId?: string;
   thumbnailUrl?: string;
   /** Revision of the saved document that the current thumbnail represents. */
@@ -125,6 +150,19 @@ export interface Project extends BaseEntity {
   title: string;
   userId: string;
   templateId: string;
+  sourceTemplateId?: string;
+  sourceTemplateVersionId?: string;
+  sourceTemplateVersionNumber?: number;
+  sourceTemplateRevision?: number;
+  isUserCustomized?: boolean;
+  isDetachedFromTemplate?: boolean;
+  hasUserSavedChanges?: boolean;
+  userRevision?: number;
+  lastUserModifiedAt?: string;
+  lastTemplateSyncAt?: string;
+  hasNewerTemplateVersion?: boolean;
+  latestPublishedVersionNumber?: number;
+  canAutoSync?: boolean;
   template?: Pick<Template, 'id' | 'title' | 'thumbnailUrl'>;
   width: number;
   height: number;

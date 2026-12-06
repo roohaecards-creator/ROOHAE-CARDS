@@ -93,11 +93,12 @@ export class AuthService {
     if (!user.isActive) throw ApiError.forbidden('This account has been deactivated');
 
     user.lastLoginAt = new Date();
-    await user.save();
-
-    await activityService.log(user.id, user.role, 'auth.login', 'user', user.id);
     const tokens = issueTokens(user);
-    await this.createSession(user, tokens.refreshToken, scope, crypto.randomUUID(), userAgent);
+    await Promise.all([
+      user.save(),
+      this.createSession(user, tokens.refreshToken, scope, crypto.randomUUID(), userAgent),
+    ]);
+    void activityService.log(user.id, user.role, 'auth.login', 'user', user.id);
     return { user: user.toJSON(), accessToken: tokens.accessToken, refreshToken: tokens.refreshToken };
   }
 
@@ -124,17 +125,20 @@ export class AuthService {
     }
 
     const tokens = issueTokens(user);
-    const newHash = await this.createSession(
-      user,
-      tokens.refreshToken,
-      session.scope ?? scope,
-      session.familyId,
-      userAgent,
-    );
-
-    session.revokedAt = new Date();
-    session.replacedByHash = newHash;
-    await session.save();
+    const newHash = hashToken(tokens.refreshToken);
+    await Promise.all([
+      this.createSession(
+        user,
+        tokens.refreshToken,
+        session.scope ?? scope,
+        session.familyId,
+        userAgent,
+      ),
+      RefreshSessionModel.updateOne(
+        { _id: session._id },
+        { $set: { revokedAt: new Date(), replacedByHash: newHash } },
+      ).exec(),
+    ]);
 
     return { accessToken: tokens.accessToken, refreshToken: tokens.refreshToken };
   }

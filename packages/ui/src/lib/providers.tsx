@@ -41,7 +41,25 @@ export function AppProviders({ children }: { children: ReactNode }) {
   return (
     <QueryClientProvider client={queryClient}>
       <TooltipProvider delayDuration={250}>{children}</TooltipProvider>
-      <Toaster richColors position="bottom-right" />
+      <Toaster
+        position="bottom-right"
+        closeButton
+        toastOptions={{
+          duration: 3800,
+          classNames: {
+            toast:
+              'rounded-2xl border border-[#E7E0D3] bg-[#FBF9F4] text-[#222222] shadow-[0_14px_36px_-10px_rgba(34,34,34,0.14)] px-4 py-3 font-secondary text-[13px]',
+            title: 'font-medium text-[#222222]',
+            description: 'text-[#6E655B] text-[12px]',
+            success: 'border-[#CFE0D3] bg-[#F6FAF7] text-[#2B5337]',
+            error: 'border-[#E6C7C6] bg-[#FDF6F6] text-[#8F3533]',
+            warning: 'border-[#E7D8BE] bg-[#FCF9F2] text-[#8A5F1D]',
+            info: 'border-[#E7E0D3] bg-[#FBF9F4] text-[#222222]',
+            closeButton:
+              'border-[#E7E0D3] bg-[#F8F6F0] text-[#6E655B] hover:text-[#222222] hover:bg-[#EFEAE0]',
+          },
+        }}
+      />
     </QueryClientProvider>
   );
 }

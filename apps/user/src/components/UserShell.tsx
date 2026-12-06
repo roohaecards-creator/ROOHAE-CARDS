@@ -16,8 +16,8 @@
 
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { useEffect, type ReactNode } from 'react';
-import { Bell, FolderHeart, Home, LogOut, UserRound } from 'lucide-react';
+import { useEffect, useState, type ReactNode } from 'react';
+import { FolderHeart, Home, LogOut, UserRound } from 'lucide-react';
 import {
   cn,
   DropdownMenu,
@@ -25,6 +25,7 @@ import {
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
+  RoohaeConfirmDialog,
   Skeleton,
 } from '@roohae/ui';
 import { api, useAuthStore } from '@/lib/api';
@@ -37,6 +38,8 @@ const NAV = [
 export function UserShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
+  const [logoutOpen, setLogoutOpen] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
   // AUTH STATE:
   // Reads current user profile, hydration status, and session clearing function
   const { user, hydrated, clear } = useAuthStore();
@@ -103,14 +106,8 @@ export function UserShell({ children }: { children: ReactNode }) {
             })}
           </nav>
 
-          {/* Right: notifications + profile */}
-          <div className="ml-auto flex items-center gap-3">
-            {/* Bell */}
-            <button className="relative flex h-10 w-10 items-center justify-center rounded-full border border-[#E7DDD6] bg-white/60 text-[#6B6B6B] transition-colors hover:bg-white hover:shadow-sm">
-              <Bell className="h-4.5 w-4.5" />
-              <span className="absolute right-2.5 top-2.5 h-2 w-2 rounded-full bg-[#C5A572] ring-2 ring-white" />
-            </button>
-
+          {/* Right: profile */}
+          <div className="ml-auto flex items-center">
             {/* Profile dropdown */}
             <DropdownMenu>
               <DropdownMenuTrigger className="flex items-center gap-2.5 rounded-full border border-[#E7DDD6] bg-white/60 p-1 pr-3.5 transition-all hover:bg-white hover:shadow-sm">
@@ -137,12 +134,7 @@ export function UserShell({ children }: { children: ReactNode }) {
                     Sign out user action -> clears auth store -> routes to / */}
                 <DropdownMenuItem
                   destructive
-                  onSelect={() => {
-                    void api.logoutSession().finally(() => {
-                      clear();
-                      router.replace('/');
-                    });
-                  }}
+                  onSelect={() => setLogoutOpen(true)}
                 >
                   <LogOut className="h-4 w-4" /> Sign out
                 </DropdownMenuItem>
@@ -174,6 +166,26 @@ export function UserShell({ children }: { children: ReactNode }) {
           </span>
         </div>
       </footer>
+      <RoohaeConfirmDialog
+        open={logoutOpen}
+        onOpenChange={setLogoutOpen}
+        title="Sign out of Roohae Cards?"
+        description="You will need to sign in again to access your saved designs."
+        confirmLabel="Sign out"
+        tone="warning"
+        loading={loggingOut}
+        onConfirm={async () => {
+          setLoggingOut(true);
+          try {
+            await api.logoutSession();
+          } finally {
+            clear();
+            setLoggingOut(false);
+            setLogoutOpen(false);
+            router.replace('/');
+          }
+        }}
+      />
     </div>
   );
 }

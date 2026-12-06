@@ -29,6 +29,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
   GridFsThumbnail,
+  RoohaeDeleteDialog,
 } from '@roohae/ui';
 import { api, API_BASE_URL } from '@/lib/api';
 import {
@@ -44,6 +45,7 @@ export function TemplateTableActions({ template }: { template: Template }) {
   const deleteMutation = useDeleteTemplate();
 
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
 
   return (
     <>
@@ -93,7 +95,7 @@ export function TemplateTableActions({ template }: { template: Template }) {
               Archive
             </DropdownMenuItem>
           )}
-          <DropdownMenuItem destructive onSelect={() => deleteMutation.mutate(template.id)}>
+          <DropdownMenuItem destructive onSelect={() => setDeleteOpen(true)}>
             <Trash2 className="mr-2 h-4 w-4" /> Delete
           </DropdownMenuItem>
         </DropdownMenuContent>
@@ -121,6 +123,30 @@ export function TemplateTableActions({ template }: { template: Template }) {
           </div>
         </DialogContent>
       </Dialog>
+      <RoohaeDeleteDialog
+        open={deleteOpen}
+        onOpenChange={setDeleteOpen}
+        title="Delete this template?"
+        description="This template will be permanently removed from the catalog. Existing customer projects remain intact."
+        itemName={template.title}
+        confirmLabel="Delete template"
+        loading={deleteMutation.isPending}
+        preview={
+          <GridFsThumbnail
+            apiClient={api}
+            apiBaseUrl={API_BASE_URL}
+            thumbnailAssetId={template.thumbnailAssetId}
+            thumbnailUrl={template.thumbnailUrl}
+            alt={template.title}
+            className="h-full w-full object-cover"
+            fallback={<div className="h-full w-full bg-[#F8F6F0]" />}
+          />
+        }
+        onConfirm={async () => {
+          await deleteMutation.mutateAsync(template.id);
+          setDeleteOpen(false);
+        }}
+      />
     </>
   );
 }

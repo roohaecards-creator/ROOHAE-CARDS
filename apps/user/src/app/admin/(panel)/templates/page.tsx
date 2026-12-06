@@ -33,6 +33,7 @@ import {
   GridFsThumbnail,
   Input,
   Label,
+  RoohaeDeleteDialog,
   Select,
   SelectContent,
   SelectItem,
@@ -65,6 +66,7 @@ export default function TemplatesPage() {
   const [status, setStatus] = useState<string>('all');
   const [search, setSearch] = useState('');
   const [createOpen, setCreateOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<Template | null>(null);
 
   // API QUERIES & MUTATIONS:
   // Fetches templates and handles status change, duplication, deletion
@@ -145,7 +147,7 @@ export default function TemplatesPage() {
               }
               onArchive={() => setStatusMutation.mutate({ id: template.id, status: 'archived' })}
               onDuplicate={() => duplicateMutation.mutate(template.id)}
-              onDelete={() => deleteMutation.mutate(template.id)}
+              onDelete={() => setDeleteTarget(template)}
             />
           ))}
         </div>
@@ -153,6 +155,40 @@ export default function TemplatesPage() {
 
       {/* CREATE TEMPLATE DIALOG */}
       <CreateTemplateDialog open={createOpen} onOpenChange={setCreateOpen} />
+
+      <RoohaeDeleteDialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+        title="Delete this template?"
+        description="This template will be permanently removed from the catalog. Existing customer projects are preserved."
+        itemName={deleteTarget?.title}
+        confirmLabel="Delete template"
+        loading={deleteMutation.isPending}
+        preview={
+          deleteTarget ? (
+            <GridFsThumbnail
+              apiClient={api}
+              apiBaseUrl={API_BASE_URL}
+              thumbnailAssetId={deleteTarget.thumbnailAssetId}
+              thumbnailUrl={deleteTarget.thumbnailUrl}
+              alt={deleteTarget.title}
+              className="h-full w-full object-cover"
+              fallback={
+                <div className="flex h-full items-center justify-center">
+                  <LayoutTemplate className="h-4 w-4 text-[#C5A572]/50" />
+                </div>
+              }
+            />
+          ) : undefined
+        }
+        onConfirm={async () => {
+          if (!deleteTarget) return;
+          await deleteMutation.mutateAsync(deleteTarget.id);
+          setDeleteTarget(null);
+        }}
+      />
     </>
   );
 }

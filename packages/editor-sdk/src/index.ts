@@ -15,6 +15,13 @@ export { RoohaeEditor } from './RoohaeEditor';
 export * from './BorderLayerManager';
 export { ExportService } from './ExportService';
 export { loadFonts } from './fonts';
+export {
+  getPageSideAtIndex,
+  resolvePreviewPair,
+  togglePreviewFlip,
+  type PreviewPairState,
+  type PreviewSide,
+} from './previewPairing';
 export { useRoohaeEditor } from './react/useRoohaeEditor';
 
 export type {
